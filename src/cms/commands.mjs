@@ -394,7 +394,7 @@ async function confirmDraft(api, o, id, parsed) {
   }
 }
 
-async function saveDraft(api, o, parsed, report, file, { dir, added = [], baseRef = null, rw = null } = {}) {
+async function saveDraft(api, o, parsed, report, file, { dir, added = [], baseRef = null, rw = null, forPublish = false, allowDateStamp = false } = {}) {
   const head = stateOfFile(parsed);
   const versions = versionsOf(file, parsed, report.base, rw);
   let got = await loadTarget(api, o, parsed, report, versions, file, dir);
@@ -430,6 +430,18 @@ async function saveDraft(api, o, parsed, report, file, { dir, added = [], baseRe
   const pendingIsHead = hasPending && draftMatches(pendingData, { coverPrefix: o.media?.cover?.prefix, base: item.data || {}, version: parsed, fields: o.fields, slug: item.slug });
   const content = plan.changes.filter((c) => ["title", "excerpt", "body", "image"].includes(c));
   const needDraft = !pendingIsHead && (content.length > 0 || (hasPending && plan.changes.length > 0));
+  // T57: this run will call EmDash's publish on a live post (publishCmd publishes exactly when a draft is saved or the pending
+  // draft is the file). 0.1.0's publish sets published_at = COALESCE(published_at, now), and no REST route can set it
+  // (contentUpdateBody has no publishedAt; it is a system column): a post that is live with NO date would get the publish time
+  // as its date (datePublished, RSS item, home-page order), and nothing here could put it back. Refused before any write.
+  if (forPublish && item.status === "published" && (needDraft || pendingIsHead)) {
+    report.publishedAtBefore = item.publishedAt ?? null;
+    if (!item.publishedAt) {
+      if (!allowDateStamp) throw new Refused(`post "${item.slug}" is live with no published date (published_at is null in the CMS). EmDash 0.1.0's publish would stamp the publish time as its published date (datePublished, RSS pubDate, home-page order), and the API has no way to set or restore a date. Nothing was sent. The date has to be set in the CMS database first (no API route sets it), or a person accepts the stamp with --allow-date-stamp`, "no-published-at");
+      report.dateStamp = true;
+      report.highRisk = [...(report.highRisk || []), `--allow-date-stamp: "${item.slug}" has no published date; this publish stamps the publish time as its published date`];
+    }
+  }
   if (!needDraft) { report.draftSaved = false; report.draftReason = pendingIsHead ? "the CMS draft already matches the file" : "no content change"; return { item, head, changes: plan.changes, pendingIsHead }; }
   if (hasPending && !content.length) report.draftReason = "a pending draft of an older version was replaced by the current file";
   report.guard = await writeGuard(api, o, item);
@@ -549,7 +561,7 @@ export async function publishCmd(flags, { fetch: f = globalThis.fetch } = {}) {
   // The file as written stays the source for --write-back; the CMS gets the body with the CMS media URLs.
   const m = await withMedia(api, o, parsed, report, flags, file);
   const sent = m.parsed;
-  const { item, head, changes, pendingIsHead } = await saveDraft(api, o, sent, report, file, { dir, added: v.addedReadOnly, baseRef: flags.base ? null : flags["base-ref"] && String(flags["base-ref"]), rw: m.rw });
+  const { item, head, changes, pendingIsHead } = await saveDraft(api, o, sent, report, file, { dir, added: v.addedReadOnly, baseRef: flags.base ? null : flags["base-ref"] && String(flags["base-ref"]), rw: m.rw, forPublish: true, allowDateStamp: !!flags["allow-date-stamp"] });
   delete report.base;
   report.id = item.id;
   report.changes = changes;
@@ -572,6 +584,13 @@ export async function publishCmd(flags, { fetch: f = globalThis.fetch } = {}) {
   if (left.length) report.mismatch = left;
   report.status = final.item.status;
   report.liveUrl = pageUrl(api.base, o.urlPattern, final.item.slug);
+  // T57: a post that was live with a date keeps it. Publish never moves it in EmDash 0.1.0 (COALESCE); this read-back proves it
+  // for the CMS the run really talked to (an upgrade that changes publish would be caught here, after one post, exit 2).
+  if (report.publishedAtBefore) {
+    report.publishedAtAfter = final.item.publishedAt ?? null;
+    report.datePreserved = report.publishedAtAfter === report.publishedAtBefore;
+    if (!report.datePreserved) { const e = new Error(`DANGER: publishing "${final.item.slug}" changed its published date from ${report.publishedAtBefore} to ${report.publishedAtAfter}; datePublished and the RSS item moved. Set the date back in the CMS`); e.exit = 2; throw e; }
+  }
   if (flags["write-back"] && report.verified) {
     const meta = { ...parsed.meta, id: final.item.id, status: final.item.status, publishedAt: final.item.publishedAt ?? null, baseRev: final._rev ?? null };
     writeFileSync(file, stringifyMirror(meta, parsed.body));
