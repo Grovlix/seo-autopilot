@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **New (opt-in):** `seo-autopilot cms export|validate|draft|publish|discard|preview-check|schema|media-refs` keeps posts of an EmDash CMS as Markdown files in git, so the pull-request flow works for sites whose posts live in a CMS. Preview drafts, publish with a read-back, local images and a cover uploaded to the media library, and a refusal to write unless drafts are proven to stay apart from the live post. No dependencies, no effect unless the command is run. See `docs/cms-mirror.md`.
+
 Connect any website to the client portal with just its address.
 
 - **New:** "Add and scan" in the portal. The `scan` Edge Function (Supabase, `cloud/portal/supabase/functions/scan`) crawls the site daily with the product's own crawler and audit rules, with no repository and no GitHub Actions minutes. pg_cron wakes it every 10 minutes; "Scan now" wakes it at once.

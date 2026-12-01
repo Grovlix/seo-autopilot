@@ -85,7 +85,12 @@ seo-autopilot ui [--open]                        local app to manage every proje
 seo-autopilot mcp [--project folder]             MCP server for Claude, ChatGPT and other AI assistants
 seo-autopilot projects add|list|remove [folder]  choose which website folders the app shows
 seo-autopilot state restore|save                 load or save memory on the "seo-data" branch
+seo-autopilot cms export|validate|draft|publish  keep CMS posts (EmDash) as Markdown files in git (opt-in)
 ```
+
+## Sites whose posts live in a CMS (optional)
+
+If your posts are rows in a CMS database instead of files in git, the pull-request flow (review, content-loss checks, `git revert`) has nothing to work on. The optional `cms` command bridges that for [EmDash](https://github.com/emdash-cms/emdash) (0.1.0, including Astro sites that use it): `cms export` writes each post as a Markdown file, a pull request edits the file, and a merge publishes it through the CMS API. Nothing runs unless you call it, and it needs only `EMDASH_URL` and `EMDASH_TOKEN`. Writes stay off until you set `"revisionsProven": true` in a settings file after `cms preview-check` shows that drafts do not touch the live post. See [docs/cms-mirror.md](docs/cms-mirror.md).
 
 ## Documentation
 
@@ -98,6 +103,7 @@ seo-autopilot state restore|save                 load or save memory on the "seo
 - [Research suite and site intelligence: keywords, rank, gap, optimiser, AI visibility, authority, link graph, vitals, schema, entity](docs/research-suite.md)
 - [Use it from Claude or ChatGPT (MCP)](docs/mcp.md)
 - [Backlinks](docs/backlinks.md)
+- [CMS mirror: posts in EmDash as Markdown files](docs/cms-mirror.md)
 - [Configuration reference](docs/configuration.md)
 - [Jobs and secrets](docs/jobs.md)
 - [Measurement and compliance: consent, sensitive topics, pace, citations](docs/measurement-and-compliance.md)
