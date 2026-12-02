@@ -1380,3 +1380,13 @@ Review R2b (2026-11-26): only the current file goes live; file names and post fi
 - **R3-2 (LOW).** `last` is the newest window version with a non-empty `diffState` against this file, not `!sameState` (sameState skips SEO when one side has no SEO keys).
 - **R3-3 (known limit).** A rollback to the `--base-ref` version itself is not detected while the point is stuck (it cannot be told from a failed publish of the next version without a publish record). Documented; the revision-history check would cover it.
 - **Checked.** 2 tests, red first; `npm test` 791/788/0/3; R10 round-3 sim 9/9 with X1 and X4 flipped; T16 window sim 12/12; round-2 sim 20/20.
+
+## D78 (2026-12-02): WordPress is read through the public REST API first; writes wait for an Editor user and an Application Password
+
+**Context.** A WordPress blog (multi-blog plan, option A: a WordPress REST mirror adapter) should join the mirror flow. Its public REST API serves published posts, Yoast's head JSON and terms without a login; writes need an account. Creating that account is the site owner's call (GO item).
+
+**Decision.** `src/cms/wordpress.mjs` is a GET-only client without credentials; `cms` dispatches to it when `--cms wordpress` or the settings file's `"type"` says so, and only then. Read commands: export, inspect (alias schema), post, plus the offline validate and media-refs. Every write command refuses before any request (exit 3, `wordpress-writes-off`). Bodies convert from `content.rendered` with a small dependency-free converter (`src/cms/wp-html.mjs`); a block without a faithful Markdown form stays verbatim as raw HTML, and export skips a post whose blocks would not render back the same.
+
+**Tradeoffs.** Raw HTML blocks are not editable as Markdown; on posts that are a pasted HTML document the whole body is one such block. The public API returns rendered HTML, not the stored editor content, so a later write from Markdown would turn a block-editor post into a classic post and drop default block classes. Yoast's computed title (with the site name) is stored as `seoTitle`; writing it back as the per-post Yoast title would double the suffix. Both are for the write half to settle.
+
+**Not decided here (write half).** Auth (Editor user + Application Password over HTTP Basic, env vars only), Yoast meta writes over REST, cache purge after publish, a revisions round trip on a draft before any publish, and whether to send `content.raw` (needs `context=edit`) for posts written in the block editor.

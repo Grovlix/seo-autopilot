@@ -23,6 +23,7 @@ import { parseMirror, stringifyMirror, itemToMirror, stateOfItem, stateOfFile, d
 import { fromMarkdown, countWords } from "./portable-text.mjs";
 import { mediaOptions, prepareMedia, rewriteVersion, mediaRefsOf, mediaIndex, mediaUrlsIn, readLocal, coverRefOf, MediaError, DEFAULT_PREFIX } from "./media.mjs";
 import { mainScope, visibleText } from "../audit/extract.mjs";
+import { createWordPressClient, postToMirror, yoastOf, WordPressError } from "./wordpress.mjs";
 
 /** A refusal for safety (exit 3). code: a short machine-readable reason ("foreign-draft", "live-changed", ...). */
 class Refused extends Error { constructor(msg, code = null) { super(msg); this.exit = 3; this.refusal = code; } }
@@ -791,6 +792,7 @@ export async function mediaRefsCmd(flags) {
 
 export async function cms({ flags = {}, positional = [] } = {}, deps = {}) {
   const sub = positional[0];
+  if (cmsTypeOf(flags) === "wordpress") return wordpressCms(sub, flags, deps);
   const run = { export: exportCmd, validate: validateCmd, draft: draftCmd, publish: publishCmd, discard: discardCmd, "preview-check": previewCheckCmd, schema: schemaCmd, "media-refs": mediaRefsCmd }[sub];
   if (!run) throw new Error("usage: cms export|validate|draft|publish|discard|preview-check|schema|media-refs (see docs/cms-mirror.md)");
   try { return await run(flags, deps); }
@@ -798,6 +800,122 @@ export async function cms({ flags = {}, positional = [] } = {}, deps = {}) {
     if (e instanceof Refused || e.exit) { out({ action: sub, refused: e instanceof Refused || (e instanceof MediaError && e.exit === 3), ...(e.refusal ? { refusal: e.refusal } : {}), error: e.message }); return e.exit || 3; }
     if (e.report) { out({ action: sub, error: e.message, ...e.report }); return 1; }
     if (e instanceof EmDashError) { out({ action: sub, error: e.message, status: e.status, code: e.code }); return 1; }
+    throw e;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ WordPress (read only)
+//
+// A site whose settings file says "type": "wordpress" (or --cms wordpress) uses these instead of the EmDash commands.
+// Read commands only: export, inspect (alias schema), post, and the offline validate and media-refs. Every write command
+// refuses before any request (exit 3, refusal "wordpress-writes-off"). Connection: the wp-json root from --url, the
+// settings file's "url", or WORDPRESS_URL. No credentials are read or sent.
+
+export const WORDPRESS_WRITES_OFF = "WordPress writes are not enabled (needs an Editor user + Application Password, GO item)";
+
+/** "wordpress" when --cms or the settings file's "type" says so; otherwise null (the EmDash commands, unchanged). */
+export function cmsTypeOf(flags) {
+  if (flags.cms != null) return String(flags.cms).toLowerCase() === "wordpress" ? "wordpress" : null;
+  if (!flags.settings) return null;
+  try { return String(JSON.parse(readFileSync(String(flags.settings), "utf8")).type || "").toLowerCase() === "wordpress" ? "wordpress" : null; }
+  catch { return null; } // an unreadable settings file fails in the EmDash path exactly as before
+}
+
+function wpSettings(flags) {
+  const st = flags.settings ? JSON.parse(readFileSync(String(flags.settings), "utf8")) : {};
+  const num = (flag, key) => { const v = flags[flag] ?? st[key]; return v == null || v === "" ? undefined : Number(v); };
+  return { url: flags.url || st.url || process.env.WORDPRESS_URL, delayMs: num("delay-ms", "delayMs"), timeoutMs: num("timeout-ms", "timeoutMs"), maxBytes: num("max-bytes", "maxBytes"), perPage: num("per-page", "perPage"), maxPages: num("max-pages", "maxPages") };
+}
+function wpClient(flags, deps) {
+  const s = wpSettings(flags);
+  return createWordPressClient({ ...s, fetch: deps.fetch || globalThis.fetch, ...(deps.sleep ? { sleep: deps.sleep } : {}), ...(deps.minDelayMs != null ? { minDelayMs: deps.minDelayMs } : {}) });
+}
+
+async function wpTerms(api, report) {
+  const maps = {};
+  for (const [name, fn] of [["categories", api.categories], ["tags", api.tags]]) {
+    try { const r = await fn(); maps[name] = new Map(r.items.map((t) => [t.id, t.slug])); report.taxonomies[name] = r.truncated ? "truncated" : "ok"; }
+    catch (e) { maps[name] = new Map(); report.taxonomies[name] = e.status ? `HTTP ${e.status}` : "error"; }
+  }
+  return maps;
+}
+
+/** cms export (WordPress): every published post to <dir>/<slug>.md. Same file rules as the EmDash export. */
+export async function wpExportCmd(flags, deps = {}) {
+  const dir = String(flags.dir || "");
+  if (!dir) throw new Error("--dir is required (the mirror folder)");
+  checkFolder(dir);
+  const api = wpClient(flags, deps);
+  const listed = await api.listPosts();
+  const report = { cms: "wordpress", api: api.base, listed: listed.items.length, total: listed.total, totalPages: listed.totalPages, truncated: listed.truncated, written: [], skipped: [], opaque: [], noYoast: [], featuredImage: {}, fieldsPresent: {}, taxonomies: {} };
+  const terms = await wpTerms(api, report);
+  if (!flags.dry) mkdirSync(dir, { recursive: true });
+  const count = {};
+  for (const post of listed.items) {
+    const slug = post.slug;
+    if (!slug) { report.skipped.push({ id: post.id, reason: "no slug" }); continue; }
+    if (unsafeSlug(slug)) { report.skipped.push({ slug, id: post.id, reason: "the slug has path characters or starts with a dot; it cannot be a file name" }); continue; }
+    if (listed.items.filter((p) => p.slug === slug).length > 1) { report.skipped.push({ slug, id: post.id, reason: "the same slug is used by more than one post" }); continue; }
+    const target = resolve(dir, `${slug}.md`);
+    if (dirname(target) !== resolve(dir)) { report.skipped.push({ slug, id: post.id, reason: "the file would be outside the mirror folder" }); continue; }
+    if (unsafePostFile(target, dir)) { report.skipped.push({ slug, id: post.id, reason: unsafePostFile(target, dir) }); continue; }
+    let media = null;
+    if (post.featured_media && !post._embedded?.["wp:featuredmedia"]?.[0]?.source_url) { try { media = await api.media(post.featured_media); } catch { /* reported as the featured state */ } }
+    let m;
+    try { m = postToMirror(post, { ...terms, media }); }
+    catch (e) { report.skipped.push({ slug, id: post.id, reason: `does not convert: ${e.message}` }); continue; }
+    report.featuredImage[slug] = m.featured;
+    if (!post.yoast_head_json) report.noYoast.push(slug);
+    for (const [k, v] of Object.entries(m.meta)) if (v !== null && !(Array.isArray(v) && !v.length)) count[k] = (count[k] || 0) + 1;
+    if (!m.roundTrip.ok) { report.skipped.push({ slug, id: post.id, reason: "does not convert back unchanged", blocks: m.roundTrip.differences }); continue; }
+    if (m.opaque) report.opaque.push({ slug, blocks: m.opaque, why: [...new Set(m.problems.map((p) => p.reason))] });
+    if (!flags.dry) writeFileSync(target, m.text);
+    report.written.push(slug);
+  }
+  report.fieldsPresent = count;
+  if (existsSync(dir)) {
+    const have = new Set(listed.items.map((x) => x.slug));
+    report.notInCms = readdirSync(dir).filter((n) => n.endsWith(".md")).map((n) => n.slice(0, -3)).filter((s) => !have.has(s));
+  }
+  report.calls = api.calls;
+  out(report);
+  return report.skipped.length || listed.truncated ? 1 : 0;
+}
+
+/** cms inspect (WordPress): what the public API offers (namespaces, Yoast, auth methods) and how many posts it lists. */
+export async function wpInspectCmd(flags, deps = {}) {
+  const api = wpClient(flags, deps);
+  const idx = await api.index();
+  const ns = Array.isArray(idx.namespaces) ? idx.namespaces : [];
+  const one = await api.listPosts({ perPage: 1, maxPages: 1, fields: "id,slug,yoast_head_json" });
+  const report = { cms: "wordpress", api: api.base, name: idx.name ?? null, home: idx.home ?? null, namespaces: ns, wpV2: ns.includes("wp/v2"), yoast: ns.includes("yoast/v1"), yoastHeadOnPosts: one.items.length ? !!one.items[0].yoast_head_json : null, authentication: Object.keys(idx.authentication || {}), posts: one.total, writes: WORDPRESS_WRITES_OFF, calls: api.calls };
+  out(report);
+  return 0;
+}
+
+/** cms post --id <n> | --slug <slug> (WordPress): one post as its mirror file would be, with the conversion report. */
+export async function wpPostCmd(flags, deps = {}) {
+  const api = wpClient(flags, deps);
+  if (flags.id == null && flags.slug == null) throw new Error("give --id <post id> or --slug <slug, exactly as WordPress has it>");
+  const post = flags.id != null ? await api.getPost(flags.id) : await api.getPostBySlug(String(flags.slug));
+  if (!post) { out({ cms: "wordpress", action: "post", found: false, slug: String(flags.slug), calls: api.calls }); return 1; }
+  let media = null;
+  if (post.featured_media) { try { media = await api.media(post.featured_media); } catch { /* reported as the featured state */ } }
+  const m = postToMirror(post, { media });
+  out({ cms: "wordpress", action: "post", found: true, id: post.id, slug: post.slug, link: post.link ?? null, yoast: yoastOf(post), opaque: m.opaque, problems: m.problems, roundTrip: m.roundTrip, featured: m.featured, ...(flags.text ? { text: m.text } : {}), calls: api.calls });
+  return m.roundTrip.ok ? 0 : 1;
+}
+
+async function wordpressCms(sub, flags, deps) {
+  const writes = new Set(["draft", "publish", "discard", "preview-check"]);
+  const run = { export: wpExportCmd, inspect: wpInspectCmd, schema: wpInspectCmd, post: wpPostCmd, validate: validateCmd, "media-refs": mediaRefsCmd }[sub];
+  try {
+    if (writes.has(sub)) throw new Refused(WORDPRESS_WRITES_OFF, "wordpress-writes-off");
+    if (!run) throw new Error("usage (WordPress, read only): cms export|inspect|post|validate|media-refs (see docs/cms-mirror.md)");
+    return await run(flags, deps);
+  } catch (e) {
+    if (e instanceof Refused) { out({ cms: "wordpress", action: sub, refused: true, refusal: e.refusal, error: e.message }); return 3; }
+    if (e instanceof WordPressError) { out({ cms: "wordpress", action: sub, error: e.message, status: e.status, url: e.url, code: e.code }); return 1; }
     throw e;
   }
 }

@@ -104,3 +104,27 @@ Set `"coverDir"` (a folder inside the repository, next to `"mediaDir"`, which is
 
 A local cover needs `imageAlt` (one line, at most 300 characters; `media-cover-alt` otherwise). It goes through the same steps as a body image (path rules, type from the first bytes, size limit, upload or reuse by content hash, read-back) and is then set as the post's featured image: `featured_image` = `{ provider: "local", id, src, alt, width, height, mimeType, filename, meta: { storageKey } }` (width and height are read from the JPEG or PNG header). One cover per post. The file in git keeps its local path. `image` is compared as `{ src, alt }`, so a changed cover or alt text is a change of the post; a change of only the cover is saved as a draft and published like any other change. A file without a local cover never touches the CMS image. `discard` recognises its own preview draft with the cover.
 
+
+## WordPress (read only)
+
+A site whose settings file has `"type": "wordpress"` (or `--cms wordpress`) is read through the public WordPress REST API (`wp-json`, namespace `wp/v2`) instead of EmDash. Code: `src/cms/wordpress.mjs` (client, post to mirror file), `src/cms/wp-html.mjs` (HTML and Markdown). Decision D78. Without that type, every `cms` command behaves exactly as above.
+
+Connection: the wp-json root from `--url`, the settings file's `"url"` (for example `https://example.com/blog/wp-json/`) or `WORDPRESS_URL`. https is required except for localhost. No credentials are read or sent: the client only sends GET, without an Authorization header, so it sees what the public sees (published posts).
+
+| Command | What it does |
+|---|---|
+| `cms export --dir posts --settings cms.json [--dry]` | One file per published post, same file format and folder rules as the EmDash export. Reports `fieldsPresent` (how many posts have each key), `featuredImage` per post, `noYoast`, `opaque` (blocks kept as raw HTML, with the reason), `taxonomies`, `notInCms` and every call. A post whose body would not render back to the same blocks is skipped and listed (exit 1). |
+| `cms inspect` (also `schema`) | The API index: site name, namespaces (`wp/v2`, `yoast/v1`), authentication methods, whether posts carry the Yoast head, and the post count. |
+| `cms post --id <n>` or `--slug <slug>` [`--text`] | One post's conversion report (Yoast head, opaque blocks, round trip); `--text` adds the file it would write. |
+| `cms validate`, `cms media-refs` | As for EmDash (offline). |
+| `cms draft`, `publish`, `discard`, `preview-check` | Refused before any request: exit 3, `refusal: wordpress-writes-off`, "WordPress writes are not enabled (needs an Editor user + Application Password, GO item)". |
+
+Settings keys besides `type` and `url`: `delayMs` (default 1000, at least 250 between requests), `timeoutMs` (20000), `maxBytes` (8 MB per response), `perPage` (1-100, default 100), `maxPages` (50; a longer list is reported `truncated` and export exits 1). There are no retries.
+
+Front matter: `id` (the WordPress id as a string), `slug` exactly as WordPress returns it (a non-Latin slug stays percent-encoded in lower case, `%d8%a3...`, and the file is named after it; it is never decoded or re-encoded), `title` and `excerpt` (plain text of the rendered fields; the public API does not say whether an excerpt was written or generated from the body), `status`, `publishedAt` and `modifiedAt` (the GMT dates, UTC), `seoTitle`, `seoDescription`, `seoImage`, `canonical`, `noIndex` (from Yoast's `yoast_head_json` when Yoast SEO is active; `seoTitle` is the title as served, with the site name, not the per-post Yoast field), `categories` and `tags` (slugs), `image` and `imageAlt` (the featured image), `byline` (Yoast's author name), `link` (the public URL).
+
+Body: the rendered HTML (`content.rendered`) converted to Markdown. Headings (an `id` is kept as `## Title {#id}`), paragraphs, bold, italic, inline code, links (href only), images (src and alt), line breaks, bullet and numbered lists (nested, one line per item), block quotes of paragraphs, horizontal rules, code blocks and a figure holding one image have a Markdown form. Any other block, or a supported block carrying an attribute the Markdown cannot hold (a class other than WordPress's default block classes, style, target, rel, width, srcset), is kept verbatim between `<!--raw-html-->` and `<!--/raw-html-->` lines; leave those alone or delete them whole. Every block is rendered back to HTML and compared after normalizing.
+
+What does not survive Markdown back to HTML: WordPress's default block classes (`wp-block-heading`, `wp-block-paragraph`, `wp-block-list`, `wp-block-quote`, `wp-block-separator`, `wp-block-code`, `wp-block-image`), `b` and `i` (written back as `strong` and `em`), character references (`&#8217;` comes back as the character), and whitespace between and inside blocks. Block-editor comments are not in the rendered HTML at all, so a post saved from Markdown would be a classic (freeform) post in the block editor. These matter only for the write half.
+
+Known limits: tested against WordPress 7.1 with Yoast SEO through recorded public responses (`test/fixtures/wordpress/`) and one live read-only run; other versions and themes are not tested. Drafts, scheduled and private posts need a login and are not listed. The rendered HTML includes what filters and shortcodes produced, not what the editor stored (`content.raw` needs a login).
