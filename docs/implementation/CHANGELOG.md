@@ -2,6 +2,13 @@
 
 Dated session entries; history is preserved. Product release notes are in the root `CHANGELOG.md`.
 
+## 2026-12-02 (D78: read-only WordPress adapter, on feat/w4a-wordpress-readonly; code change, nothing deployed)
+- **Code:** new `src/cms/wordpress.mjs` (GET-only REST client: pagination by `X-WP-TotalPages`, `per_page` capped at 100, timeout, response size cap, at least 250 ms between requests (default 1 s), no retries, errors with HTTP status and URL; Yoast head, featured image, post to mirror file with the slug kept exactly); new `src/cms/wp-html.mjs` (HTML to Markdown and back, raw-HTML blocks for the rest, per-block round-trip check); `src/cms/commands.mjs` (WordPress dispatch: export, inspect/schema, post, validate, media-refs; write commands refused); `bin/seo-autopilot.mjs` help line.
+- **Tests:** `test/cms-wordpress.test.mjs` (19), `test/cms-wordpress-html.test.mjs` (8), fake fetch `test/fixtures/fake-wordpress.mjs`, recorded responses `test/fixtures/wordpress/recorded.json` (12 public GETs, trimmed). `npm test`: 871 tests, 869 pass, 0 fail, 2 skipped (main at 375ce3c: 844/842/0/2).
+- **Live (read only):** `cms inspect` + `cms export` against a WordPress 7.1 blog's public API, 5 GETs; 5/5 posts written, 0 skipped, 4 with raw-HTML blocks (a table; pasted HTML documents; figures with size classes); `cms validate` ok. Output kept in a scratch folder, not committed.
+- **Documentation:** `docs/cms-mirror.md` WordPress section, root `CHANGELOG.md`, D78, STATUS.
+- **Deployment:** none.
+
 ## 2026-11-26, round 4 (D77 amended: review R10 round 3 fixes to the drift window, on feat/cms-discard-slug-update; code change, nothing deployed)
 - **Code:**
   - `src/cms/mirror.mjs`: the `live-older-version` refusal text is built by `olderVersionReason`; it names both causes (a rollback in the admin, or a newer merged version that was never published) and both ways out (`--base-ref` = the first commit named, only when no other file is pending; or publish the newest version's text in the admin), and says to compare the live post with both commits before exporting (R3-1). The refusal logic is unchanged.
