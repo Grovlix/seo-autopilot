@@ -1,8 +1,11 @@
-// WordPress read-only client for the public REST API (wp-json, namespace wp/v2), and a post as a mirror file.
+// WordPress REST API (wp-json, namespace wp/v2): a read-only public client, a post as a mirror file, and a writer.
 //
-// Read only by construction: the client has one request function and it sends GET, with no credentials (no
-// Authorization header, no cookies, a URL with a user name or password is refused). Writes (draft, publish) are not
-// built: they need an Editor user and an Application Password, which the site's owner has to create and approve first.
+// createWordPressClient is read only by construction: one request function that sends GET, with no credentials (no
+// Authorization header, no cookies, a URL with a user name or password is refused).
+// createWordPressWriter (end of this file) authenticates with an Application Password (HTTP Basic, from the caller; the
+// header is built once and never logged) and refuses every non-GET unless it was created with writes === true, before
+// anything is sent. It never retries: a write that fails or times out stops the caller, and a network failure on a
+// write is marked uncertain (it may have landed).
 //
 // Politeness: one request at a time, at least delayMs (default 1000) between the end of one and the start of the next,
 // a timeout per request, a cap on the response size, and no retries. Every failure is a WordPressError naming the HTTP
@@ -197,4 +200,145 @@ export function postToMirror(post, { categories = new Map(), tags = new Map(), m
     link: post.link ?? null, modifiedAt: gmt(post.modified_gmt),
   };
   return { text: stringifyMirror(meta, conv.markdown), slug: post.slug, meta, markdown: conv.markdown, opaque: conv.opaque, problems: conv.problems, roundTrip: conv.roundTrip, featured: featured.state };
+}
+
+// ------------------------------------------------------------------------------------------------ write client
+//
+// The write half, used only by the WordPress write commands in src/cms/commands.mjs. Off unless the caller passes
+// writes: true (the commands pass it only when the site's settings file says "writes": true): every request other than
+// GET is refused before it is sent, with code "wordpress-writes-off". Auth: an Application Password (HTTP Basic, user name
+// and password from the environment; never logged, never put in an error, never sent to another origin). https only
+// (localhost for tests), no credentials in the URL, a timeout per request, no redirects (a redirect could turn a POST into
+// a GET or send the Authorization header elsewhere), and NO automatic retry: a write that failed or timed out is reported,
+// and the caller decides. A timeout on a write is "uncertain": WordPress may have applied it.
+
+export const WRITES_OFF_CODE = "wordpress-writes-off";
+const WRITE_DEFAULTS = { timeoutMs: 30000, delayMs: 500, maxMediaPages: 50 };
+
+/**
+ * opts: { url (the wp-json root), user, password, writes (true turns non-GET requests on), fetch, sleep, delayMs,
+ * minDelayMs, timeoutMs, maxBytes, maxMediaPages, userAgent }. Returns { base, origin, calls, authenticated, writes, me,
+ * post, postsBySlug, createPost, updatePost, revisions, termsBySlug, listMedia, mediaItem, uploadMedia, updateMedia, fetchFile }.
+ */
+export function createWordPressWriter({ url, user = null, password = null, writes = false, fetch: f = globalThis.fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), delayMs = WRITE_DEFAULTS.delayMs, minDelayMs = MIN_DELAY_MS, timeoutMs = WRITE_DEFAULTS.timeoutMs, maxBytes = DEFAULTS.maxBytes, maxMediaPages = WRITE_DEFAULTS.maxMediaPages, userAgent = "seo-autopilot-cms-mirror" } = {}) {
+  if (!url) throw new Error("WordPress URL is missing (the wp-json root: pass --url, set \"url\" in the settings file, or WORDPRESS_URL)");
+  let u;
+  try { u = new URL(String(url)); } catch { throw new Error("WordPress URL is not a valid URL"); }
+  if (u.username || u.password) throw new Error("WordPress URL must not contain a user name or password");
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  if (u.protocol !== "https:" && !local) throw new Error(`WordPress URL must use https (got ${u.protocol}//${u.host})`);
+  if (u.search || u.hash) throw new Error("WordPress URL must be the wp-json root, without a query or fragment");
+  if ((user && !password) || (!user && password)) throw new Error("give both the WordPress user name and the Application Password, or neither");
+  if (user && /[:\r\n]/.test(String(user))) throw new Error("the WordPress user name must not contain \":\" or a line break");
+  const base = u.toString().replace(/\/*$/, "/");
+  const delay = Math.max(Number(delayMs) || 0, minDelayMs);
+  // Built once and kept in this closure only: never in calls, reports or errors.
+  const auth = user ? `Basic ${Buffer.from(`${user}:${String(password).replace(/\s+/g, "")}`).toString("base64")}` : null;
+  const calls = [];
+  let last = 0;
+
+  async function request(method, path, { params = {}, json, form, accept = "application/json" } = {}) {
+    const target = new URL(path, base);
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) target.searchParams.set(k, String(v));
+    const href = target.toString();
+    if (!href.startsWith(base)) throw new WordPressError(`refusing a request outside the WordPress API root: ${href}`, { url: href });
+    const shown = href.slice(u.origin.length);
+    if (method !== "GET" && writes !== true) throw new WordPressError(`refusing ${method} ${shown}: WordPress writes are off`, { url: href, code: WRITES_OFF_CODE });
+    if (last) { const wait = last + delay - Date.now(); if (wait > 0) await sleep(wait); }
+    const headers = { accept, "user-agent": userAgent };
+    if (auth) headers.authorization = auth;
+    let body;
+    if (json !== undefined) { headers["content-type"] = "application/json"; body = JSON.stringify(json); }
+    else if (form !== undefined) body = form;
+    let res;
+    try {
+      res = await f(href, { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(Number(timeoutMs) || WRITE_DEFAULTS.timeoutMs) });
+    } catch (e) {
+      last = Date.now();
+      calls.push({ method, path: shown, status: 0 });
+      const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
+      const err = new WordPressError(`WordPress ${method} ${shown} failed: ${timedOut ? `timed out after ${timeoutMs} ms` : `network error: ${e?.cause?.code || e?.message || e}`}${method !== "GET" ? " (the write may or may not have been applied; it was not retried)" : ""}`, { url: href });
+      err.uncertain = method !== "GET";
+      throw err;
+    }
+    calls.push({ method, path: shown, status: res.status });
+    let text;
+    try { text = await readCapped(res, Number(maxBytes) || DEFAULTS.maxBytes); }
+    finally { last = Date.now(); }
+    if (res.status >= 300 && res.status < 400) throw new WordPressError(`WordPress ${method} ${shown} failed: HTTP ${res.status} redirect to ${res.headers.get("location") || "?"} (not followed)`, { status: res.status, url: href });
+    if (text == null) throw new WordPressError(`WordPress ${method} ${shown} failed: the response is larger than ${maxBytes} bytes`, { status: res.status, url: href });
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* checked below */ }
+    if (!res.ok) {
+      const code = parsed?.code ?? null;
+      throw new WordPressError(`WordPress ${method} ${shown} failed: HTTP ${res.status}${code ? ` ${code}` : ""}${parsed?.message ? `: ${String(parsed.message).slice(0, 300)}` : ""}`, { status: res.status, url: href, code });
+    }
+    if (parsed === null) throw new WordPressError(`WordPress ${method} ${shown} failed: HTTP ${res.status} but the response is not JSON (a login or firewall page?)`, { status: res.status, url: href });
+    return { json: parsed, headers: res.headers };
+  }
+
+  const id = (v) => { const n = Number(v); if (!Number.isInteger(n) || n <= 0) throw new Error(`not a WordPress id: ${JSON.stringify(v)}`); return n; };
+  const EDIT = { context: "edit" };
+  return {
+    base, origin: u.origin, calls, authenticated: !!auth, writes: writes === true,
+    /** The user the Application Password belongs to (context edit: roles and capabilities). */
+    me: async () => (await request("GET", "wp/v2/users/me", { params: EDIT })).json,
+    /** One post in context edit (raw title, excerpt and content), or null on 404. */
+    post: async (postId) => {
+      try { return (await request("GET", `wp/v2/posts/${id(postId)}`, { params: EDIT })).json; }
+      catch (e) { if (e.status === 404) return null; throw e; }
+    },
+    /** Every post with exactly this slug in any status the user may see (publish, future, draft, pending, private). */
+    postsBySlug: async (slug) => {
+      if (typeof slug !== "string" || !slug) throw new Error("slug is missing");
+      const r = await request("GET", "wp/v2/posts", { params: { slug, status: "publish,future,draft,pending,private", per_page: 100, ...EDIT } });
+      return (Array.isArray(r.json) ? r.json : []).filter((p) => p.slug === slug);
+    },
+    createPost: async (fields) => (await request("POST", "wp/v2/posts", { json: fields })).json,
+    updatePost: async (postId, fields) => (await request("POST", `wp/v2/posts/${id(postId)}`, { json: fields })).json,
+    /** The post's stored revisions, newest first: [{ id, date_gmt, modified_gmt, author }]. */
+    revisions: async (postId) => (await request("GET", `wp/v2/posts/${id(postId)}/revisions`, { params: { per_page: 100, _fields: "id,date_gmt,modified_gmt,author,parent", ...EDIT } })).json,
+    /** Existing terms of a taxonomy (categories, tags) with these slugs: [{ id, slug }]. Never creates one. */
+    termsBySlug: async (taxonomy, slugs) => {
+      if (!["categories", "tags"].includes(taxonomy)) throw new Error(`unknown taxonomy ${taxonomy}`);
+      if (!slugs.length) return [];
+      const r = await request("GET", `wp/v2/${taxonomy}`, { params: { slug: slugs.join(","), per_page: 100, _fields: "id,slug,name" } });
+      return Array.isArray(r.json) ? r.json : [];
+    },
+    /** Every image in the media library (context edit, paged). Throws when there are more than maxMediaPages pages. */
+    listMedia: async () => {
+      const items = [];
+      for (let page = 1; ; page++) {
+        const r = await request("GET", "wp/v2/media", { params: { per_page: 100, media_type: "image", _fields: "id,slug,source_url,date_gmt,alt_text,mime_type", ...(page > 1 ? { page } : {}), ...EDIT } });
+        if (!Array.isArray(r.json)) throw new WordPressError("WordPress media list is not a list", {});
+        items.push(...r.json);
+        const total = Number(r.headers.get("x-wp-totalpages")) || 1;
+        if (page >= total || !r.json.length) return items;
+        if (page >= maxMediaPages) throw new WordPressError(`the media library has more than ${maxMediaPages} pages; refusing to guess whether an image is already there`, {});
+      }
+    },
+    mediaItem: async (mediaId) => (await request("GET", `wp/v2/media/${id(mediaId)}`, { params: { _fields: "id,slug,source_url,alt_text,mime_type", ...EDIT } })).json,
+    /** Upload one file (multipart: file, slug, title, alt_text). */
+    uploadMedia: async ({ filename, type, bytes, slug, title, altText }) => {
+      const form = new FormData();
+      form.set("file", new Blob([bytes], { type }), filename);
+      if (slug) form.set("slug", slug);
+      if (title) form.set("title", title);
+      if (altText) form.set("alt_text", altText);
+      return (await request("POST", "wp/v2/media", { form })).json;
+    },
+    updateMedia: async (mediaId, fields) => (await request("POST", `wp/v2/media/${id(mediaId)}`, { json: fields })).json,
+    /** The bytes behind a URL on the site's own origin (an uploaded file, read back). No Authorization header is sent. */
+    async fetchFile(fileUrl) {
+      let t;
+      try { t = new URL(fileUrl, base); } catch { throw new Error(`media URL ${String(fileUrl).slice(0, 80)} is not a URL`); }
+      if (t.origin !== u.origin) throw new Error(`media URL ${t.origin} is not on the site's origin ${u.origin}`);
+      if (last) { const wait = last + delay - Date.now(); if (wait > 0) await sleep(wait); }
+      let res;
+      try { res = await f(t.toString(), { method: "GET", headers: { "user-agent": userAgent }, redirect: "manual", signal: AbortSignal.timeout(Number(timeoutMs) || WRITE_DEFAULTS.timeoutMs) }); }
+      finally { last = Date.now(); }
+      calls.push({ method: "GET", path: t.pathname, status: res.status });
+      return { status: res.status, type: res.headers.get("content-type") || "", bytes: Buffer.from(await res.arrayBuffer()) };
+    },
+  };
 }

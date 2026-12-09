@@ -244,7 +244,7 @@ test("cms inspect and post (wordpress)", async () => {
   assert.match(missing.report.url, /\/wp\/v2\/posts\/999999/);
 });
 
-test("every write command refuses for wordpress before any request", async () => {
+test("by default every write command refuses for wordpress before any request", async () => {
   const dir = tmp();
   for (const sub of ["draft", "publish", "discard", "preview-check"]) {
     const w = wpDeps();
@@ -254,7 +254,7 @@ test("every write command refuses for wordpress before any request", async () =>
     assert.equal(report.error, WORDPRESS_WRITES_OFF);
     assert.equal(w.log.length, 0, `${sub} made a request`);
   }
-  assert.equal(WORDPRESS_WRITES_OFF, "WordPress writes are not enabled (needs an Editor user + Application Password, GO item)");
+  assert.equal(WORDPRESS_WRITES_OFF, 'WordPress writes are not enabled (the settings file needs "writes": true, and WORDPRESS_USER + WORDPRESS_APP_PASSWORD hold an Application Password)');
 });
 
 test("the cms type comes from --cms or the settings file; anything else stays on EmDash", () => {

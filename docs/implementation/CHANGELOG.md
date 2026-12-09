@@ -2,6 +2,12 @@
 
 Dated session entries; history is preserved. Product release notes are in the root `CHANGELOG.md`.
 
+## 2026-12-10 (D79: WordPress writes, on feat/w23-wordpress-writes; code change, nothing deployed)
+- **Code:** `src/cms/wordpress.mjs` `createWordPressWriter`; `src/cms/commands.mjs` WordPress `draft`, `publish`, `unpublish`, `revisions`, `discard` (exit 4), the writes switch (`"writes": true`) and `WORDPRESS_USER`/`WORDPRESS_APP_PASSWORD`.
+- **Tests:** `test/cms-wordpress-write.test.mjs` (29) on `test/fake-wordpress-server.mjs` (node:http): writes off sends nothing; create, update, publish, unpublish; media reuse; 401/403/500 mid-run; timeout uncertain; slug collision; read-back mismatch; terms; SEO; capabilities. `test/cms-wordpress.test.mjs`: the writes-off message.
+- **Documentation:** `docs/cms-mirror.md` "WordPress writes", D79, STATUS, root CHANGELOG.
+- **Deployment:** none.
+
 ## 2026-12-02 (D78: read-only WordPress adapter, on feat/w4a-wordpress-readonly; code change, nothing deployed)
 - **Code:** new `src/cms/wordpress.mjs` (GET-only REST client: pagination by `X-WP-TotalPages`, `per_page` capped at 100, timeout, response size cap, at least 250 ms between requests (default 1 s), no retries, errors with HTTP status and URL; Yoast head, featured image, post to mirror file with the slug kept exactly); new `src/cms/wp-html.mjs` (HTML to Markdown and back, raw-HTML blocks for the rest, per-block round-trip check); `src/cms/commands.mjs` (WordPress dispatch: export, inspect/schema, post, validate, media-refs; write commands refused); `bin/seo-autopilot.mjs` help line.
 - **Tests:** `test/cms-wordpress.test.mjs` (19), `test/cms-wordpress-html.test.mjs` (8), fake fetch `test/fixtures/fake-wordpress.mjs`, recorded responses `test/fixtures/wordpress/recorded.json` (12 public GETs, trimmed). `npm test`: 871 tests, 869 pass, 0 fail, 2 skipped (main at 375ce3c: 844/842/0/2).

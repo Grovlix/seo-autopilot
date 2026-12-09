@@ -2,7 +2,13 @@
 
 Kept short; read at the start of every session. Plan: [../product/SYSTEM-READINESS-PLAN.md](../product/SYSTEM-READINESS-PLAN.md) (phases 0 to 8). Agent detail: [../product/AGENT-INTELLIGENCE-PLAN.md](../product/AGENT-INTELLIGENCE-PLAN.md). History: [history/STATUS-to-2026-11-12.md](history/STATUS-to-2026-11-12.md) (full capability table and earlier checks), [history/STATUS-to-2026-11-03.md](history/STATUS-to-2026-11-03.md). Detail: [CHANGELOG.md](CHANGELOG.md), [DECISIONS.md](DECISIONS.md). Deployed state: [../deployment-status.md](../deployment-status.md).
 
-## 0e. Branch `feat/w4a-wordpress-readonly` (2026-12-02, Grovlix fork, on main 375ce3c, D78, multi-blog W4a)
+## 0f. Branch `feat/w23-wordpress-writes` (2026-12-10, Grovlix fork, on main d6dd83c, D79)
+- Implemented: WordPress writes. `createWordPressWriter` (Application Password over Basic auth from env, https only, timeout, no retry, every non-GET refused unless built with writes === true) and `cms draft|publish|unpublish|revisions` for WordPress, on only with `"writes": true` in the settings file. Read-back after every write (slug, status, raw title/excerpt, normalized-body hash, featured image); media by content-hash slug; existing terms only; Yoast fields refused unless `seoMeta`; slug collision at publish put back to draft; nothing deleted.
+- Verified: offline only, `test/cms-wordpress-write.test.mjs` (29) against a stateful fake WordPress over real HTTP (`test/fake-wordpress-server.mjs`); full suite in the PR body.
+- **Not verified:** any write against a real WordPress (none was made); kses behaviour for a real Author user; Application Password auth through a real security plugin or CDN.
+- Next: the ops repository wires it per site behind its stage and runs a draft round trip on the real site after the owner's GO.
+
+ (2026-12-02, Grovlix fork, on main 375ce3c, D78, multi-blog W4a)
 - Implemented: read-only WordPress adapter (`src/cms/wordpress.mjs` GET-only client, `src/cms/wp-html.mjs` HTML/Markdown converter, wiring in `src/cms/commands.mjs` for `--cms wordpress` or settings `"type": "wordpress"`: export, inspect/schema, post, validate, media-refs; draft/publish/discard/preview-check refuse with exit 3 `wordpress-writes-off`). EmDash path unchanged (one dispatch line; every existing test unchanged and green).
 - Verified: `npm test` 871/869/0/2 (main 844/842/0/2), 27 new tests offline against 12 recorded public GET responses (`test/fixtures/wordpress/`). Live read-only run against a production WordPress 7.1 + Yoast blog: `cms inspect` and `cms export` (5 GETs), 5 of 5 posts exported, 0 skipped, `cms validate` ok on the export (scratch folder, not committed).
 - **Not verified:** any write (none built); other WordPress versions or themes; sites with more than one page of posts live (pagination tested on recorded pages only); a non-Yoast site live. Not deployed (library code, no workflow change).
