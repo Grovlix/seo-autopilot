@@ -218,7 +218,7 @@ const WRITE_DEFAULTS = { timeoutMs: 30000, delayMs: 500, maxMediaPages: 50 };
 /**
  * opts: { url (the wp-json root), user, password, writes (true turns non-GET requests on), fetch, sleep, delayMs,
  * minDelayMs, timeoutMs, maxBytes, maxMediaPages, userAgent }. Returns { base, origin, calls, authenticated, writes, me,
- * post, postsBySlug, createPost, updatePost, revisions, termsBySlug, listMedia, mediaItem, uploadMedia, updateMedia, fetchFile }.
+ * post, postsBySlug, postsBySlugs, createPost, updatePost, revisions, termsBySlug, listMedia, mediaItem, uploadMedia, updateMedia, fetchFile }.
  */
 export function createWordPressWriter({ url, user = null, password = null, writes = false, fetch: f = globalThis.fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), delayMs = WRITE_DEFAULTS.delayMs, minDelayMs = MIN_DELAY_MS, timeoutMs = WRITE_DEFAULTS.timeoutMs, maxBytes = DEFAULTS.maxBytes, maxMediaPages = WRITE_DEFAULTS.maxMediaPages, userAgent = "seo-autopilot-cms-mirror" } = {}) {
   if (!url) throw new Error("WordPress URL is missing (the wp-json root: pass --url, set \"url\" in the settings file, or WORDPRESS_URL)");
@@ -293,6 +293,12 @@ export function createWordPressWriter({ url, user = null, password = null, write
       if (typeof slug !== "string" || !slug) throw new Error("slug is missing");
       const r = await request("GET", "wp/v2/posts", { params: { slug, status: "publish,future,draft,pending,private", per_page: 100, ...EDIT } });
       return (Array.isArray(r.json) ? r.json : []).filter((p) => p.slug === slug);
+    },
+    /** Every post whose slug is one of these (one request; the REST slug filter takes a list), in any status the user may see. */
+    postsBySlugs: async (slugs) => {
+      if (!Array.isArray(slugs) || !slugs.length || slugs.some((x) => typeof x !== "string" || !x || x.includes(","))) throw new Error("slugs are missing");
+      const r = await request("GET", "wp/v2/posts", { params: { slug: slugs.join(","), status: "publish,future,draft,pending,private", per_page: 100, ...EDIT } });
+      return (Array.isArray(r.json) ? r.json : []).filter((p) => slugs.includes(p.slug));
     },
     createPost: async (fields) => (await request("POST", "wp/v2/posts", { json: fields })).json,
     updatePost: async (postId, fields) => (await request("POST", `wp/v2/posts/${id(postId)}`, { json: fields })).json,

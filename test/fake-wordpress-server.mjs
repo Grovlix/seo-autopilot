@@ -92,8 +92,8 @@ export async function startFakeWordPress({ user = "mirror-bot", password = "abcd
     let m;
     if (route === "wp/v2/users/me" && req.method === "GET") return json(res, 200, { id: state.userId, slug: user, roles, capabilities });
     if (route === "wp/v2/posts" && req.method === "GET") {
-      const slug = u.searchParams.get("slug"); const statuses = (u.searchParams.get("status") || "publish").split(",");
-      return json(res, 200, [...state.posts.values()].filter((p) => (!slug || p.slug === slug) && statuses.includes(p.status) && visible(p)).map(view));
+      const slugs = (u.searchParams.get("slug") || "").split(",").filter(Boolean); const statuses = (u.searchParams.get("status") || "publish").split(",");
+      return json(res, 200, [...state.posts.values()].filter((p) => (!slugs.length || slugs.includes(p.slug)) && statuses.includes(p.status) && visible(p)).map(view));
     }
     if (route === "wp/v2/posts" && req.method === "POST") {
       const b = body();

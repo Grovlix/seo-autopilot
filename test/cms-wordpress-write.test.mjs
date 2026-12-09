@@ -423,3 +423,120 @@ test("the body sent is the classic HTML of markdownToHtml", async (t) => {
   assert.equal(wp.state.posts.get(r.report.id).content, markdownToHtml("One.\n\n## Two\n\nThree.\n"));
   assert.equal(wp.state.media.size, 0);
 });
+
+// ------------------------------------------------------------------------------------------------ review of #22: slug at publish, after errors, re-runs
+
+/** A fetch that runs every request, then misbehaves once after the publish: "read-503" (the next GET of a post answers 503),
+ * "lost" (the publish lands but its response is lost), "lost-unreadable" (lost, and every later read of a post answers 503). */
+function faultyFetch(mode) {
+  let armed = false;
+  return async (url, init = {}) => {
+    const path = new URL(String(url)).pathname;
+    const isPublish = init.method === "POST" && /\/wp\/v2\/posts\/\d+$/.test(path) && String(init.body || "").includes('"status":"publish"');
+    const readPost = (!init.method || init.method === "GET") && /\/wp\/v2\/posts\/\d+$/.test(path);
+    if (armed && readPost && (mode === "read-503" || mode === "lost-unreadable")) {
+      if (mode === "read-503") armed = false;
+      return new Response(JSON.stringify({ code: "cf_503", message: "Service Unavailable" }), { status: 503, headers: { "content-type": "application/json" } });
+    }
+    const res = await globalThis.fetch(url, init);
+    if (isPublish) {
+      armed = true;
+      if (mode !== "read-503") { await res.arrayBuffer(); const e = new TypeError("fetch failed"); e.cause = { code: "ECONNRESET" }; throw e; }
+    }
+    return res;
+  };
+}
+const postsOf = (wp) => [...wp.state.posts.values()].map((p) => ({ id: p.id, author: p.author, slug: p.slug, status: p.status }));
+const liveOf = (wp) => postsOf(wp).filter((p) => p.status === "publish");
+
+for (const mode of ["read-503", "lost"]) {
+  test(`slug collision when ${mode === "read-503" ? "the read after the publish answers 503" : "the publish response is lost"}: back to draft, exit 2, nothing live; a re-run adds no post and names the leftover`, async (t) => {
+    const wp = await startFakeWordPress(); t.after(wp.close);
+    wp.addPost({ slug: SLUG, status: "draft", author: 1, title: "Someone else's draft" }); // hidden from this user
+    const s = site(wp);
+    const r1 = await run(["publish", "--file", s.file, "--settings", s.st], { ...DEPS, fetch: faultyFetch(mode) }, creds(wp));
+    assert.equal(r1.code, 2, r1.text);
+    assert.equal(r1.report.refusal, "slug-collision");
+    assert.equal(r1.report.rolledBack, true);
+    assert.equal(r1.report.liveAs, undefined);
+    assert.deepEqual(liveOf(wp), [], "nothing live after run 1");
+    const pub = r1.report.written.find((w) => w.what === "publish");
+    assert.ok(pub, "the publish is in the written list even when its response was lost");
+    if (mode === "lost") assert.equal(pub.uncertain, true);
+    const mine = postsOf(wp).filter((p) => p.author === wp.state.userId);
+    assert.equal(mine.length, 1);
+    assert.equal(mine[0].slug, `${SLUG}-2`);
+    const before = postsOf(wp).length;
+    const r2 = await cmd(wp, "publish", s);
+    assert.equal(r2.code, 3, r2.text);
+    assert.equal(r2.report.refusal, "slug-leftover");
+    assert.match(r2.report.error, new RegExp(`post ${mine[0].id} "${SLUG}-2" \\(draft\\)`));
+    assert.equal(postsOf(wp).length, before, "the re-run created no post");
+    assert.deepEqual(liveOf(wp), []);
+    noDelete(wp);
+  });
+}
+
+test("the publish response is lost and the post cannot be read: the report says MAYBE LIVE with the id, exit non-zero", async (t) => {
+  const wp = await startFakeWordPress(); t.after(wp.close);
+  wp.addPost({ slug: SLUG, status: "draft", author: 1, title: "Someone else's draft" });
+  const s = site(wp);
+  const r = await run(["publish", "--file", s.file, "--settings", s.st], { ...DEPS, fetch: faultyFetch("lost-unreadable") }, creds(wp));
+  assert.notEqual(r.code, 0, r.text);
+  const mine = postsOf(wp).find((p) => p.author === wp.state.userId);
+  assert.match(r.report.liveAs, new RegExp(`MAYBE LIVE \\(post ${mine.id};`));
+  assert.equal(r.report.uncertain, true);
+});
+
+test("a live leftover of this file under -2 (an older run): the re-run puts it back to draft, exit 2, and adds no post; LIVE as when that fails", async (t) => {
+  const wp = await startFakeWordPress(); t.after(wp.close);
+  wp.addPost({ slug: SLUG, status: "draft", author: 1, title: "Someone else's draft" });
+  const s = site(wp);
+  await run(["publish", "--file", s.file, "--settings", s.st], { ...DEPS, fetch: faultyFetch("read-503") }, creds(wp));
+  const mine = postsOf(wp).find((p) => p.author === wp.state.userId);
+  wp.state.posts.get(mine.id).status = "publish"; // as an older build left it: live under -2
+  const before = postsOf(wp).length;
+  const r = await cmd(wp, "publish", s);
+  assert.equal(r.code, 2, r.text);
+  assert.equal(r.report.refusal, "slug-leftover");
+  assert.equal(r.report.rolledBack, true);
+  assert.deepEqual(liveOf(wp), []);
+  assert.equal(postsOf(wp).length, before);
+  // the same, but the unpublish fails: LIVE as "<slug>-2" with the id
+  wp.state.posts.get(mine.id).status = "publish";
+  wp.state.faults.push({ method: "POST", path: new RegExp(`/wp/v2/posts/${mine.id}$`), status: 500, times: 1 });
+  const f = await cmd(wp, "publish", s);
+  assert.equal(f.code, 2, f.text);
+  assert.equal(f.report.rolledBack, false);
+  assert.match(f.report.liveAs, new RegExp(`LIVE as "${SLUG}-2" \\(post ${mine.id}\\)`));
+  // a dry run never writes: it names the live leftover and stops
+  const d = await cmd(wp, "publish", s, ["--dry"]);
+  assert.equal(d.code, 3, d.text);
+  assert.match(d.report.error, /LIVE as/);
+});
+
+test("an own post at <slug>-2 that this file did not make is left alone: the publish goes ahead", async (t) => {
+  const wp = await startFakeWordPress(); t.after(wp.close);
+  wp.addPost({ slug: `${SLUG}-2`, status: "publish", author: wp.state.userId, title: "Another article", content: "<p>Other</p>" });
+  const s = site(wp);
+  const r = await cmd(wp, "publish", s);
+  assert.equal(r.code, 0, r.text);
+  assert.equal(r.report.leftovers, undefined);
+  assert.equal(liveOf(wp).length, 2);
+});
+
+test("role ceiling: no capabilities from users/me, or edit_others_posts (Editor, Administrator): refused before any write", async (t) => {
+  for (const [capabilities, refusal] of [[null, "wordpress-no-capability"], [{ edit_posts: true, publish_posts: true, upload_files: true, edit_others_posts: true }, "wordpress-role-too-high"]]) {
+    const wp = await startFakeWordPress({ roles: capabilities ? ["editor"] : ["author"], capabilities }); t.after(wp.close);
+    const s = site(wp);
+    for (const sub of ["draft", "publish"]) {
+      const r = await cmd(wp, sub, s);
+      assert.equal(r.code, 3, r.text);
+      assert.equal(r.report.refusal, refusal, sub);
+    }
+    const u = await run(["unpublish", "--id", "200", "--settings", s.st], DEPS, creds(wp));
+    assert.equal(u.code, 3, u.text);
+    assert.equal(u.report.refusal, refusal, "unpublish");
+    assert.deepEqual(wp.writes(), []);
+  }
+});

@@ -1020,6 +1020,51 @@ async function wpReadBack(api, id, expect) {
 
 class WrittenButDifferent extends Error { constructor(msg, refusal = null) { super(msg); this.exit = 2; this.refusal = refusal; } }
 
+/**
+ * The user of the Application Password, with a role ceiling: users/me must return a capabilities object (context edit), and the user
+ * must not be able to edit other users' posts (edit_others_posts: an Editor or Administrator). The mirror runs as an Author only.
+ */
+async function wpRoleCheck(api, report) {
+  const me = await api.me();
+  report.user = { id: me?.id ?? null, roles: Array.isArray(me?.roles) ? me.roles : null };
+  const caps = me?.capabilities && typeof me.capabilities === "object" && !Array.isArray(me.capabilities) ? me.capabilities : null;
+  if (!caps) throw new Refused("users/me returned no capabilities for the user of the Application Password, so its role cannot be checked; the mirror writes only as an Author (publish_posts, upload_files, and never edit_others_posts)", "wordpress-no-capability");
+  if (caps.edit_others_posts) throw new Refused(`the user of the Application Password can edit other users' posts (edit_others_posts${report.user.roles ? `, roles ${report.user.roles.join(", ")}` : ""}); the mirror writes only as an Author: give it a user with the Author role`, "wordpress-role-too-high");
+  return { me, caps };
+}
+
+/** "LIVE as <slug>" for the report when a post may be live under a slug it must not have. */
+const liveAs = (id, slug) => (slug ? `LIVE as "${slug}" (post ${id}): put it back to draft in the WordPress admin now` : `MAYBE LIVE (post ${id}; its slug and status could not be read): check it in the WordPress admin now`);
+
+/**
+ * After an error once the publish request was sent (its response lost, or a read after it failed): read the post by id and, when it is
+ * live under another slug than the file's, put it back to draft. Always throws: the original error, or WrittenButDifferent for a slug
+ * collision. When the post cannot be read or put back, the report says liveAs with the id, and the run exits non-zero.
+ */
+async function wpAfterPublishError(api, id, slug, report, written, err) {
+  if (err?.uncertain) { const w = written.findLast((x) => x.what === "publish" && x.id === id); if (w) w.uncertain = true; }
+  let p = null;
+  for (let i = 0; i < 2 && !p; i++) { try { p = await api.post(id); } catch { /* read again once */ } }
+  if (!p) { report.liveAs = liveAs(id, null); throw err; }
+  report.afterError = { id, status: p.status, slug: p.slug };
+  if (p.status === "publish" && p.slug !== slug) await wpRollbackSlug(api, id, slug, p.slug, report, written);
+  throw err;
+}
+
+/** A post WordPress published under a unique slug ("<slug>-2"): back to draft at once (never deleted). Always throws. */
+async function wpRollbackSlug(api, id, slug, gotSlug, report, written) {
+  let status = null;
+  try {
+    const r = await api.updatePost(id, { status: "draft" });
+    written.push({ what: "unpublish", id, why: "slug-collision" });
+    status = r?.status ?? null;
+    if (status !== "draft") { try { status = (await api.post(id))?.status ?? status; } catch { /* the response is the answer */ } }
+  } catch { status = null; }
+  report.rolledBack = status === "draft";
+  if (!report.rolledBack) report.liveAs = liveAs(id, gotSlug);
+  throw new WrittenButDifferent(`WordPress published post ${id} as "${gotSlug}", not "${slug}" (another post holds the slug). ${report.rolledBack ? `It was put back to draft and keeps the slug "${gotSlug}"` : `Putting it back to draft FAILED: it is ${report.liveAs}`}; find the post that holds "${slug}" (another user's draft, or a trashed post) and remove it, then remove or rename post ${id} in the WordPress admin before publishing again`, "slug-collision");
+}
+
 /** cms draft | publish for WordPress. */
 async function wpWriteCmd(mode, flags, deps) {
   const ws = wpWriteSettings(flags);
@@ -1044,10 +1089,8 @@ async function wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, repo
   // 1. Reads and refusals: nothing is written before every check below passed.
   const badSeo = seoNotWritable(parsed, base, ws.seoMeta);
   if (badSeo.length) throw new Refused(`${badSeo.join(", ")} ${hasId ? "changed" : "set"} in the file, but this site's REST API cannot write ${badSeo.length > 1 ? "them" : "it"} (no "seoMeta" for ${badSeo.length > 1 ? "them" : "it"} in the settings): set ${badSeo.length > 1 ? "them" : "it"} in the WordPress admin, or keep ${badSeo.length > 1 ? "them" : "it"} ${hasId ? "as in the previous version" : "null (noIndex false)"}`, "seo-not-writable");
-  const me = await api.me();
-  report.user = { id: me.id ?? null, roles: Array.isArray(me.roles) ? me.roles : null };
-  const caps = me.capabilities && typeof me.capabilities === "object" ? me.capabilities : null;
-  if (caps && mode === "publish" && !caps.publish_posts) throw new Refused(`the user of the Application Password cannot publish posts (no publish_posts capability)`, "wordpress-no-capability");
+  const { me, caps } = await wpRoleCheck(api, report);
+  if (mode === "publish" && !caps.publish_posts) throw new Refused(`the user of the Application Password cannot publish posts (no publish_posts capability)`, "wordpress-no-capability");
   let target = null;
   if (hasId) {
     if (mode === "draft") throw new Refused(`${m.slug}: post ${m.id} is a published post; WordPress keeps no separate draft of a live post (saving would change the live page). Publish it through the reviewed merge instead`, "wordpress-live-no-draft");
@@ -1079,7 +1122,7 @@ async function wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, repo
   // The media library, read once to recognise a draft or post this file made (its images are already uploaded).
   const mediaApi = wpMediaApi(api, ws.mediaSlugPrefix, written);
   const needsMedia = !!o.media && (mediaRefsOf(parsed.body, o.media.prefix).images.length > 0 || !!coverRefOf(parsed, o.media));
-  if (needsMedia && caps && !caps.upload_files) throw new Refused("the user of the Application Password cannot upload files (no upload_files capability), and this file has local images", "wordpress-no-capability");
+  if (needsMedia && !caps.upload_files) throw new Refused("the user of the Application Password cannot upload files (no upload_files capability), and this file has local images", "wordpress-no-capability");
   const index = needsMedia || (o.media && base && (mediaRefsOf(base.body, o.media.prefix).images.length > 0 || coverRefOf(base, o.media))) ? await mediaIndex(mediaApi) : null;
   const rw = index ? (p, sha) => rewriteVersion(p, { media: o.media, index, ref: sha }) : (p) => p;
   const baseRef = flags.base ? null : flags["base-ref"] ? String(flags["base-ref"]) : null;
@@ -1105,6 +1148,27 @@ async function wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, repo
         const drift = wpDiff(live, wpFileState(previous));
         if (drift.length) throw new Refused(`the live post "${m.slug}" changed outside the mirror (${drift.join(", ")} differ from the previous file); export it again before editing`, "live-changed");
       }
+    }
+  }
+  // A post of this user that an earlier run published under a unique slug ("<slug>-2" .. "<slug>-9", the publish's response or the
+  // read after it lost) and that was made from this file: never add another post next to it. A live one goes back to draft.
+  if (!hasId) {
+    const candidates = Array.from({ length: 8 }, (_, i) => `${m.slug}-${i + 2}`);
+    const versions = [current, ...(previous ? [previous] : []), ...gitVersionsOf(file, rw).map((x) => x.parsed)];
+    const mine = (await api.postsBySlugs(candidates)).filter((p) => report.user.id != null && p.author === report.user.id && ["publish", "future", "draft", "pending", "private"].includes(p.status));
+    const left = mine.filter((p) => versions.some((ver) => !wpDiff({ ...wpPostState(p), slug: m.slug }, wpFileState(ver)).length));
+    if (left.length) {
+      report.leftovers = left.map((p) => ({ id: p.id, slug: p.slug, status: p.status }));
+      const names = left.map((p) => `post ${p.id} "${p.slug}" (${p.status})`).join(", ");
+      const live = left.filter((p) => p.status === "publish");
+      if (!live.length || dry) throw new Refused(`${names} is this file's post from an earlier run, published under a unique slug because another post holds "${m.slug}". Nothing new is created: find the post that holds "${m.slug}" (another user's draft, or a trashed post) and remove it, then remove or rename ${left.length > 1 ? "these" : "this one"} in the WordPress admin${live.length ? ` (${live.map((p) => `post ${p.id} is ${liveAs(p.id, p.slug)}`).join("; ")})` : ""}`, "slug-leftover");
+      for (const p of live) {
+        let status = null;
+        try { const r = await api.updatePost(p.id, { status: "draft" }); written.push({ what: "unpublish", id: p.id, why: "slug-leftover" }); status = r?.status ?? null; } catch { status = null; }
+        if (status !== "draft") report.liveAs = [report.liveAs, liveAs(p.id, p.slug)].filter(Boolean).join("; ");
+      }
+      report.rolledBack = !report.liveAs;
+      throw new WrittenButDifferent(`${names} is this file's post from an earlier run, published under a unique slug because another post holds "${m.slug}". ${report.rolledBack ? "It was put back to draft" : `Putting it back to draft FAILED: ${report.liveAs}`}. Nothing new is created: find the post that holds "${m.slug}" and remove it, then remove or rename the leftover in the WordPress admin before publishing again`, "slug-leftover");
     }
   }
   if (dry) {
@@ -1171,18 +1235,20 @@ async function wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, repo
     sentFields = { title: m.title, excerpt: m.excerpt ?? "", html: head.html };
     const same = (await api.postsBySlug(m.slug)).filter((p) => p.id !== id);
     if (same.length) throw new Refused(`another post (${same.map((p) => `${p.id} ${p.status}`).join(", ")}) has the slug "${m.slug}": WordPress would publish this one as "${m.slug}-2". Nothing was published; the draft ${id} stays`, "slug-collision");
-    await api.updatePost(id, { status: "publish" });
+    // Listed before the request: a lost response may still have published.
     written.push({ what: "publish", id });
+    let res;
+    try { res = await api.updatePost(id, { status: "publish" }); }
+    catch (e) { await wpAfterPublishError(api, id, m.slug, report, written, e); }
     report.published = true;
-    const after = await api.post(id);
-    if (after && after.slug !== m.slug) {
-      // WordPress made the slug unique at publish: take it down again at once (back to draft, never deleted).
-      await api.updatePost(id, { status: "draft" });
-      written.push({ what: "unpublish", id, why: "slug-collision" });
-      const back = await api.post(id);
-      report.rolledBack = back?.status === "draft";
-      throw new WrittenButDifferent(`WordPress published post ${id} as "${after.slug}", not "${m.slug}" (another post holds the slug). It was put back to draft${report.rolledBack ? "" : " (FAILED: check it now)"} and keeps the slug \"${after.slug}\" (remove or rename it in the WordPress admin); find the post that holds \"${m.slug}\" (another user's draft, or a trashed post) before publishing again`, "slug-collision");
+    // The slug and status come from the publish response itself; a response without them is read back by id.
+    let now = res && typeof res.slug === "string" && typeof res.status === "string" ? { slug: res.slug, status: res.status } : null;
+    if (!now) {
+      try { const p = await api.post(id); now = p ? { slug: p.slug, status: p.status } : null; }
+      catch (e) { await wpAfterPublishError(api, id, m.slug, report, written, e); }
     }
+    // WordPress made the slug unique at publish: take it down again at once (back to draft, never deleted).
+    if (now && now.status === "publish" && now.slug !== m.slug) await wpRollbackSlug(api, id, m.slug, now.slug, report, written);
   } else {
     const diff = wpDiff(wpPostState(target), head);
     const fields = {};
@@ -1198,7 +1264,9 @@ async function wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, repo
   }
   // Read back: what was sent must be stored as sent (raw), and every part of the file must show (raw or rendered form;
   // parts of a live post that were not sent keep their old stored form).
-  const final = await wpCheck(api, id, { slug: m.slug, status: "publish", sent: sentFields, head, image: cover ? cover.id : undefined, ...(hasMeta ? { meta } : {}) }, report, "live");
+  let final;
+  try { final = await wpCheck(api, id, { slug: m.slug, status: "publish", sent: sentFields, head, image: cover ? cover.id : undefined, ...(hasMeta ? { meta } : {}) }, report, "live"); }
+  catch (e) { if (e instanceof WrittenButDifferent || !(!target || target.status !== "publish")) throw e; await wpAfterPublishError(api, id, m.slug, report, written, e); }
   report.id = id;
   report.status = final.status;
   report.publishedAt = gmtOf(final.date_gmt);
@@ -1244,6 +1312,7 @@ async function wpUnpublishCmd(flags, deps) {
   const report = { cms: "wordpress", action: "unpublish", file, slug, dry, written };
   const api = wpWriterFor(flags, deps, ws.writesOn && !dry);
   try {
+    await wpRoleCheck(api, report);
     let p;
     if (id != null) p = await api.post(id);
     else { const hits = (await api.postsBySlug(slug)).filter((x) => x.status === "publish"); if (hits.length > 1) throw new Refused(`${hits.length} published posts have slug "${slug}"`, "slug-taken"); p = hits[0] || null; }
