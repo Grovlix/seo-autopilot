@@ -21,9 +21,11 @@ import { execFileSync } from "node:child_process";
 import { createClient, revisionsSupported, EmDashError } from "./emdash.mjs";
 import { parseMirror, stringifyMirror, itemToMirror, stateOfItem, stateOfFile, diffState, partsFor, sameState, readOnlyOf, CONTENT_PARTS, validateFile, validateSet, draftData, draftMatches, seoPayload, writePlan, DEFAULT_FIELDS, LATIN_SLUG } from "./mirror.mjs";
 import { fromMarkdown, countWords } from "./portable-text.mjs";
-import { mediaOptions, prepareMedia, rewriteVersion, mediaRefsOf, mediaIndex, mediaUrlsIn, readLocal, coverRefOf, MediaError, DEFAULT_PREFIX } from "./media.mjs";
+import { mediaOptions, prepareMedia, rewriteVersion, mediaRefsOf, mediaIndex, mediaUrlsIn, readLocal, coverRefOf, contentHash, MediaError, DEFAULT_PREFIX } from "./media.mjs";
 import { mainScope, visibleText } from "../audit/extract.mjs";
-import { createWordPressClient, postToMirror, yoastOf, WordPressError } from "./wordpress.mjs";
+import { createWordPressClient, createWordPressWriter, postToMirror, yoastOf, textOf, WordPressError, WRITES_OFF_CODE } from "./wordpress.mjs";
+import { markdownToHtml, blocksOf } from "./wp-html.mjs";
+import { createHash } from "node:crypto";
 
 /** A refusal for safety (exit 3). code: a short machine-readable reason ("foreign-draft", "live-changed", ...). */
 class Refused extends Error { constructor(msg, code = null) { super(msg); this.exit = 3; this.refusal = code; } }
@@ -804,14 +806,16 @@ export async function cms({ flags = {}, positional = [] } = {}, deps = {}) {
   }
 }
 
-// ------------------------------------------------------------------------------------------------ WordPress (read only)
+// ------------------------------------------------------------------------------------------------ WordPress
 //
 // A site whose settings file says "type": "wordpress" (or --cms wordpress) uses these instead of the EmDash commands.
-// Read commands only: export, inspect (alias schema), post, and the offline validate and media-refs. Every write command
-// refuses before any request (exit 3, refusal "wordpress-writes-off"). Connection: the wp-json root from --url, the
-// settings file's "url", or WORDPRESS_URL. No credentials are read or sent.
+// Read commands (no credentials): export, inspect (alias schema), post, and the offline validate and media-refs.
+// Write commands (draft, publish, unpublish; revisions reads with credentials) are OFF unless the settings file says
+// "writes": true (a boolean, in the file only: no flag or environment variable turns writes on). While off, every write
+// command refuses before any request (exit 3, refusal "wordpress-writes-off"). Connection: the wp-json root from --url, the
+// settings file's "url", or WORDPRESS_URL; credentials (writes) from WORDPRESS_USER and WORDPRESS_APP_PASSWORD only.
 
-export const WORDPRESS_WRITES_OFF = "WordPress writes are not enabled (needs an Editor user + Application Password, GO item)";
+export const WORDPRESS_WRITES_OFF = "WordPress writes are not enabled (the settings file needs \"writes\": true, and WORDPRESS_USER + WORDPRESS_APP_PASSWORD hold an Application Password)";
 
 /** "wordpress" when --cms or the settings file's "type" says so; otherwise null (the EmDash commands, unchanged). */
 export function cmsTypeOf(flags) {
@@ -906,16 +910,467 @@ export async function wpPostCmd(flags, deps = {}) {
   return m.roundTrip.ok ? 0 : 1;
 }
 
-async function wordpressCms(sub, flags, deps) {
-  const writes = new Set(["draft", "publish", "discard", "preview-check"]);
-  const run = { export: wpExportCmd, inspect: wpInspectCmd, schema: wpInspectCmd, post: wpPostCmd, validate: validateCmd, "media-refs": mediaRefsCmd }[sub];
+// ------------------------------------------------------------------------------------------------ WordPress writes
+//
+// draft    a NEW file (no id) becomes an unpublished WordPress draft (created, or the draft this file made, updated). A live
+//          post has no separate draft in WordPress (saving it changes the live page), so draft refuses one.
+// publish  a new file: its draft is created or updated, read back, then published and read back again. A file with an id:
+//          the live post is updated in place, only when it still equals the file's previous version (--base / --base-ref).
+// unpublish  a live post back to draft (never deleted, never trashed), read back.
+// Every write is read back at once (title, slug, status, a hash of the body's normalized blocks, featured image). There is
+// no automatic retry: the first failed request stops the run and the report lists what was already written ("written").
+// The body goes out as classic HTML (wp-html.mjs markdownToHtml, no block comments): the editor shows it as one Classic
+// block. Media: local images (src/cms/media.mjs rules) are uploaded with the slug "<mediaSlugPrefix>-<sha1 hex of the bytes>",
+// so the next run finds them by their bytes and never uploads them twice; each is read back and must hash to the file.
+// SEO: the head fields are written only through "seoMeta" (settings: { "title": "<meta key>", "description": "<meta key>" },
+// for a site whose REST API exposes those post meta keys). Without it the file's SEO keys must stay null (new post) or
+// as in the previous version; a change is refused (seo-not-writable), never silently dropped.
+// Categories and tags (new posts): existing terms by slug only; a slug the site does not have is refused, never created.
+
+const WP_SEO_KEYS = ["seoTitle", "seoDescription", "seoImage", "canonical", "noIndex"];
+const sha256 = (s) => `sha256:${createHash("sha256").update(String(s)).digest("hex")}`;
+const bodyKey = (html) => JSON.stringify(blocksOf(String(html ?? "")));
+/** A hash of the body's normalized blocks (whitespace, default block classes and entities do not count). */
+export const wpBodyHash = (html) => sha256(bodyKey(html));
+const gmtOf = (s) => (s ? (/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? s : `${s}Z`) : null);
+
+function wpWriteSettings(flags) {
+  const st = flags.settings ? JSON.parse(readFileSync(String(flags.settings), "utf8")) : {};
+  const seoMeta = st.seoMeta && typeof st.seoMeta === "object" ? st.seoMeta : null;
+  const prefix = st.mediaSlugPrefix ?? "sha1";
+  if (!/^[a-z][a-z0-9]{0,15}$/.test(String(prefix))) throw new Error(`mediaSlugPrefix "${prefix}" must be 1-16 lowercase letters or digits, starting with a letter`);
+  return { st, writesOn: st.writes === true, seoMeta, mediaSlugPrefix: String(prefix) };
+}
+
+function wpWriterFor(flags, deps, writes) {
+  const s = wpSettings(flags);
+  const user = process.env.WORDPRESS_USER || "", password = process.env.WORDPRESS_APP_PASSWORD || "";
+  if (!user || !password) throw new Refused("WORDPRESS_USER and WORDPRESS_APP_PASSWORD must both be set (an Application Password of the site's publishing user); nothing was sent", "wordpress-no-credentials");
+  return createWordPressWriter({ url: s.url, user, password, writes, delayMs: s.delayMs, timeoutMs: s.timeoutMs, maxBytes: s.maxBytes, fetch: deps.fetch || globalThis.fetch, ...(deps.sleep ? { sleep: deps.sleep } : {}), ...(deps.minDelayMs != null ? { minDelayMs: deps.minDelayMs, delayMs: deps.minDelayMs } : {}) });
+}
+
+/** The media library seen by src/cms/media.mjs prepareMedia: items keyed by the content hash held in their slug. */
+function wpMediaApi(api, prefix, written) {
+  const re = new RegExp(`^${prefix}-([0-9a-f]{40})(?:-\\d+)?$`);
+  const hashOf = (slug) => { const m = re.exec(String(slug || "")); return m ? `sha1:${m[1]}` : null; };
+  const item = (m) => ({ id: m.id, contentHash: hashOf(m.slug), url: m.source_url, createdAt: gmtOf(m.date_gmt), alt: m.alt_text ?? null });
+  return {
+    hashOf,
+    listMedia: async () => (await api.listMedia()).map(item),
+    async uploadMedia({ filename, type, bytes }) {
+      const hash = contentHash(bytes);
+      const slug = `${prefix}-${hash.slice(5)}`;
+      const m = await api.uploadMedia({ filename, type, bytes, slug, title: filename.replace(/\.[^.]+$/, "") });
+      written.push({ what: "media", id: m.id, file: filename });
+      // Read back the key: a slug WordPress did not keep would make the next run upload the same bytes again.
+      if (hashOf(m.slug) !== hash) throw new MediaError(`WordPress stored ${filename} with the slug "${m.slug}", not "${slug}": the media library could not be searched by content hash. Nothing else was written.`, "media-slug-not-kept", 1);
+      return { item: item(m) };
+    },
+    mediaFile: (url) => api.fetchFile(url),
+  };
+}
+
+/** What a WordPress post (context edit) shows, in the forms the mirror can match: raw and rendered. */
+function wpPostState(p) {
+  return {
+    id: p.id, slug: p.slug, status: p.status, author: p.author ?? null,
+    titles: [p.title?.raw, p.title?.rendered != null ? textOf(p.title.rendered) : undefined].filter((x) => typeof x === "string"),
+    excerpts: [p.excerpt?.raw ?? "", ...(p.excerpt?.rendered != null ? [textOf(p.excerpt.rendered)] : [])],
+    bodies: [p.content?.raw, p.content?.rendered].filter((x) => typeof x === "string").map(bodyKey),
+    image: p.featured_media || null,
+  };
+}
+/** The same for a mirror file version (its body with CMS media URLs, its cover resolved to a media id when known). */
+function wpFileState(parsed) {
+  const html = markdownToHtml(parsed.body);
+  return { slug: parsed.meta.slug ?? null, title: parsed.meta.title ?? "", excerpt: parsed.meta.excerpt ?? "", html, body: bodyKey(html), image: parsed.cover ? parsed.cover.id ?? null : undefined };
+}
+/** Which parts of a file version the post does not show: ["title", "body", ...]. The image counts only when the file manages one. */
+function wpDiff(live, file) {
+  const d = [];
+  if (live.slug !== file.slug) d.push("slug");
+  if (!live.titles.includes(file.title)) d.push("title");
+  if (!live.excerpts.includes(file.excerpt)) d.push("excerpt");
+  if (!live.bodies.includes(file.body)) d.push("body");
+  if (file.image !== undefined && live.image !== file.image) d.push("image");
+  return d;
+}
+
+/** SEO keys the file changes but this site cannot take over REST (no seoMeta for them). */
+function seoNotWritable(parsed, base, seoMeta) {
+  const writable = new Set([...(seoMeta?.title ? ["seoTitle"] : []), ...(seoMeta?.description ? ["seoDescription"] : [])]);
+  const val = (meta, k) => (k === "noIndex" ? meta?.noIndex === true : meta?.[k] ?? null);
+  return WP_SEO_KEYS.filter((k) => !writable.has(k) && JSON.stringify(val(parsed.meta, k)) !== JSON.stringify(base ? val(base.meta, k) : val({}, k)));
+}
+
+/** Read a post back after a write and say what differs from what was sent. */
+async function wpReadBack(api, id, expect) {
+  const p = await api.post(id);
+  if (!p) return { post: null, problems: ["the post is not there"] };
+  const problems = [];
+  if (p.slug !== expect.slug) problems.push(`slug is "${p.slug}", not "${expect.slug}"`);
+  if (expect.status && p.status !== expect.status) problems.push(`status is "${p.status}", not "${expect.status}"`);
+  if (expect.title !== undefined && p.title?.raw !== expect.title) problems.push("title");
+  if (expect.excerpt !== undefined && (p.excerpt?.raw ?? "") !== expect.excerpt) problems.push("excerpt");
+  if (expect.html !== undefined && wpBodyHash(p.content?.raw) !== wpBodyHash(expect.html)) problems.push("content");
+  if (expect.image !== undefined && (p.featured_media || null) !== expect.image) problems.push("featured image");
+  if (expect.meta) for (const [k, v] of Object.entries(expect.meta)) if ((p.meta?.[k] ?? "") !== v) problems.push(`meta ${k}`);
+  return { post: p, problems, contentHash: wpBodyHash(p.content?.raw), rawExact: expect.html !== undefined ? p.content?.raw === expect.html : null };
+}
+
+class WrittenButDifferent extends Error { constructor(msg, refusal = null) { super(msg); this.exit = 2; this.refusal = refusal; } }
+
+/**
+ * The user of the Application Password, with a role ceiling: users/me must return a capabilities object (context edit), and the user
+ * must not be able to edit other users' posts (edit_others_posts: an Editor or Administrator). The mirror runs as an Author only.
+ */
+async function wpRoleCheck(api, report) {
+  const me = await api.me();
+  report.user = { id: me?.id ?? null, roles: Array.isArray(me?.roles) ? me.roles : null };
+  const caps = me?.capabilities && typeof me.capabilities === "object" && !Array.isArray(me.capabilities) ? me.capabilities : null;
+  if (!caps) throw new Refused("users/me returned no capabilities for the user of the Application Password, so its role cannot be checked; the mirror writes only as an Author (publish_posts, upload_files, and never edit_others_posts)", "wordpress-no-capability");
+  if (caps.edit_others_posts) throw new Refused(`the user of the Application Password can edit other users' posts (edit_others_posts${report.user.roles ? `, roles ${report.user.roles.join(", ")}` : ""}); the mirror writes only as an Author: give it a user with the Author role`, "wordpress-role-too-high");
+  // Review of #22 (C1): the capabilities alone can be shaped by a user_has_cap filter, and a multisite super admin may hold no site
+  // role at all. The user GO step (a) makes has exactly the role "author"; anything else (missing roles included) is refused.
+  if (!(report.user.roles && report.user.roles.length === 1 && report.user.roles[0] === "author")) throw new Refused(`the user of the Application Password has the roles ${report.user.roles ? JSON.stringify(report.user.roles) : "(none returned by users/me)"}, not exactly ["author"]; the mirror writes only as an Author: give it a user with the Author role and no other`, "wordpress-role-not-author");
+  return { me, caps };
+}
+
+/** A post WordPress shows, or will show at its date: "future" is a publish that WordPress scheduled (a post date ahead of now). */
+const wpLiveish = (status) => status === "publish" || status === "future";
+
+/** "LIVE as <slug>" for the report when a post may be live under a slug it must not have. */
+const liveAs = (id, slug) => (slug ? `LIVE as "${slug}" (post ${id}): put it back to draft in the WordPress admin now` : `MAYBE LIVE (post ${id}; its slug and status could not be read): check it in the WordPress admin now`);
+
+/**
+ * After an error once the publish request was sent (its response lost, or a read after it failed): read the post by id and, when it is
+ * live under another slug than the file's, put it back to draft. Always throws: the original error, or WrittenButDifferent for a slug
+ * collision. When the post cannot be read or put back, the report says liveAs with the id, and the run exits non-zero.
+ */
+async function wpAfterPublishError(api, id, slug, report, written, err) {
+  if (err?.uncertain) { const w = written.findLast((x) => x.what === "publish" && x.id === id); if (w) w.uncertain = true; }
+  let p = null;
+  for (let i = 0; i < 2 && !p; i++) { try { p = await api.post(id); } catch { /* read again once */ } }
+  if (!p) { report.liveAs = liveAs(id, null); throw err; }
+  report.afterError = { id, status: p.status, slug: p.slug };
+  if (wpLiveish(p.status) && p.slug !== slug) await wpRollbackSlug(api, id, slug, p.slug, report, written);
+  throw err;
+}
+
+/** A post WordPress published under a unique slug ("<slug>-2"): back to draft at once (never deleted). Always throws. */
+async function wpRollbackSlug(api, id, slug, gotSlug, report, written) {
+  let status = null;
   try {
-    if (writes.has(sub)) throw new Refused(WORDPRESS_WRITES_OFF, "wordpress-writes-off");
-    if (!run) throw new Error("usage (WordPress, read only): cms export|inspect|post|validate|media-refs (see docs/cms-mirror.md)");
+    const r = await api.updatePost(id, { status: "draft" });
+    written.push({ what: "unpublish", id, why: "slug-collision" });
+    status = r?.status ?? null;
+    if (status !== "draft") { try { status = (await api.post(id))?.status ?? status; } catch { /* the response is the answer */ } }
+  } catch { status = null; }
+  report.rolledBack = status === "draft";
+  if (!report.rolledBack) report.liveAs = liveAs(id, gotSlug);
+  throw new WrittenButDifferent(`WordPress published post ${id} as "${gotSlug}", not "${slug}" (another post holds the slug). ${report.rolledBack ? `It was put back to draft and keeps the slug "${gotSlug}"` : `Putting it back to draft FAILED: it is ${report.liveAs}`}; find the post that holds "${slug}" (another user's draft, or a trashed post) and remove it, then remove or rename post ${id} in the WordPress admin before publishing again`, "slug-collision");
+}
+
+/** cms draft | publish for WordPress. */
+async function wpWriteCmd(mode, flags, deps) {
+  const ws = wpWriteSettings(flags);
+  const dry = !!flags.dry;
+  if (!ws.writesOn && !dry) throw new Refused(WORDPRESS_WRITES_OFF, "wordpress-writes-off");
+  const o = options(flags);
+  const { file, dir, parsed } = readFile(flags);
+  const base = baseOf(file, flags);
+  const v = checkFile(file, parsed, base, o);
+  const m = parsed.meta;
+  const written = [];
+  const report = { cms: "wordpress", action: mode, file, slug: m.slug, dry, highRisk: v.highRisk, warnings: v.warnings, written };
+  const api = wpWriterFor(flags, deps, ws.writesOn && !dry);
+  report.writes = api.writes;
+  try {
+    return await wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, report, written, api, dry });
+  } catch (e) { e.wpReport = report; report.calls = api.calls; throw e; }
+}
+
+async function wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, report, written, api, dry }) {
+  const hasId = m.id != null && m.id !== "";
+  // 1. Reads and refusals: nothing is written before every check below passed.
+  const badSeo = seoNotWritable(parsed, base, ws.seoMeta);
+  if (badSeo.length) throw new Refused(`${badSeo.join(", ")} ${hasId ? "changed" : "set"} in the file, but this site's REST API cannot write ${badSeo.length > 1 ? "them" : "it"} (no "seoMeta" for ${badSeo.length > 1 ? "them" : "it"} in the settings): set ${badSeo.length > 1 ? "them" : "it"} in the WordPress admin, or keep ${badSeo.length > 1 ? "them" : "it"} ${hasId ? "as in the previous version" : "null (noIndex false)"}`, "seo-not-writable");
+  const { me, caps } = await wpRoleCheck(api, report);
+  if (mode === "publish" && !caps.publish_posts) throw new Refused(`the user of the Application Password cannot publish posts (no publish_posts capability)`, "wordpress-no-capability");
+  let target = null;
+  if (hasId) {
+    if (mode === "draft") throw new Refused(`${m.slug}: post ${m.id} is a published post; WordPress keeps no separate draft of a live post (saving would change the live page). Publish it through the reviewed merge instead`, "wordpress-live-no-draft");
+    if (!base) throw new Refused(`${m.slug}: a file with an id needs its previous version (--base or --base-ref), so edits made in WordPress are not overwritten`, "no-base");
+    target = await api.post(m.id);
+    if (!target) throw new Refused(`post ${m.id} (${m.slug}) is not in WordPress (deleted, trashed, or not visible to this user)`, "no-post");
+    if (target.slug !== m.slug) throw new Refused(`post ${m.id} is "${target.slug}" in WordPress but the file says "${m.slug}": the file does not belong to that post`, "other-post");
+    if (target.status !== "publish") throw new Refused(`post ${m.slug} is "${target.status}" in WordPress; the mirror only updates published posts`, "not-published");
+  } else {
+    const hits = await api.postsBySlug(m.slug);
+    if (hits.length > 1) throw new Refused(`slug "${m.slug}" is used by ${hits.length} posts in WordPress (ids ${hits.map((p) => p.id).join(", ")})`, "slug-taken");
+    target = hits[0] || null;
+    if (target && !["publish", "draft", "pending"].includes(target.status)) throw new Refused(`slug "${m.slug}" is already used by a ${target.status} post (${target.id})`, "slug-taken");
+    if (target && mode === "draft" && target.status === "publish") throw new Refused(`slug "${m.slug}" is a published post (${target.id}); WordPress keeps no separate draft of a live post`, "wordpress-live-no-draft");
+  }
+  // Terms of a new post: existing ones only, by slug.
+  const terms = {};
+  if (!target || target.status !== "publish") {
+    for (const key of ["categories", "tags"]) {
+      const want = Array.isArray(m[key]) ? m[key].map(String) : [];
+      if (!want.length) continue;
+      const got = await api.termsBySlug(key, want);
+      const ids = want.map((s) => got.find((t) => t.slug === s)?.id ?? null);
+      const missing = want.filter((_, i) => !ids[i]);
+      if (missing.length) throw new Refused(`${key} ${missing.map((s) => JSON.stringify(s)).join(", ")} do not exist on the site; the mirror never creates terms (create them in the WordPress admin first, or remove them from the file)`, "term-missing");
+      terms[key] = ids;
+    }
+  }
+  // The media library, read once to recognise a draft or post this file made (its images are already uploaded).
+  const mediaApi = wpMediaApi(api, ws.mediaSlugPrefix, written);
+  const needsMedia = !!o.media && (mediaRefsOf(parsed.body, o.media.prefix).images.length > 0 || !!coverRefOf(parsed, o.media));
+  if (needsMedia && !caps.upload_files) throw new Refused("the user of the Application Password cannot upload files (no upload_files capability), and this file has local images", "wordpress-no-capability");
+  const index = needsMedia || (o.media && base && (mediaRefsOf(base.body, o.media.prefix).images.length > 0 || coverRefOf(base, o.media))) ? await mediaIndex(mediaApi) : null;
+  const rw = index ? (p, sha) => rewriteVersion(p, { media: o.media, index, ref: sha }) : (p) => p;
+  const baseRef = flags.base ? null : flags["base-ref"] ? String(flags["base-ref"]) : null;
+  const current = rw(parsed, null);
+  const previous = base ? rw(base, baseRef) : null;
+  if (target) {
+    const live = wpPostState(target);
+    if (!hasId && target.status === "publish") {
+      // A published post with this slug and no id in the file: only the post this very file made (a publish that landed
+      // before its write-back); then there is nothing to write.
+      if (wpDiff(live, wpFileState(current)).length) throw new Refused(`slug "${m.slug}" is already used by a published post (${target.id}) that is not this file; export it to get its file`, "slug-taken");
+      report.claimedBySlug = { id: target.id, matched: "this version" };
+    } else if (!hasId) {
+      // An unpublished draft: only this mirror's own (same user, and one of this file's versions).
+      if (report.user.id != null && target.author !== report.user.id) throw new Refused(`an unpublished ${target.status} with slug "${m.slug}" (${target.id}) belongs to another user; pick another slug or remove that draft in the WordPress admin`, "foreign-draft");
+      const versions = [current, ...(previous ? [previous] : []), ...gitVersionsOf(file, rw).map((x) => x.parsed)];
+      if (!versions.some((ver) => !wpDiff(live, wpFileState(ver)).length)) throw new Refused(`an unpublished ${target.status} with slug "${m.slug}" (${target.id}) exists and was not made from this file (it was edited in the admin, or it belongs to something else); check it in the WordPress admin`, "foreign-draft");
+      report.reusedDraft = target.id;
+    } else {
+      // A live post with an id: it must still equal the previous version (raw or rendered form), or already this one.
+      const head = wpFileState(current);
+      if (wpDiff(live, head).length) {
+        const drift = wpDiff(live, wpFileState(previous));
+        if (drift.length) throw new Refused(`the live post "${m.slug}" changed outside the mirror (${drift.join(", ")} differ from the previous file); export it again before editing`, "live-changed");
+      }
+    }
+  }
+  // A post of this user that an earlier run published under a unique slug ("<slug>-2" .. "<slug>-9", the publish's response or the
+  // read after it lost) and that was made from this file: never add another post next to it. A live one goes back to draft.
+  if (!hasId) {
+    const candidates = Array.from({ length: 8 }, (_, i) => `${m.slug}-${i + 2}`);
+    const versions = [current, ...(previous ? [previous] : []), ...gitVersionsOf(file, rw).map((x) => x.parsed)];
+    const mine = (await api.postsBySlugs(candidates)).filter((p) => report.user.id != null && p.author === report.user.id && ["publish", "future", "draft", "pending", "private"].includes(p.status));
+    const left = mine.filter((p) => versions.some((ver) => !wpDiff({ ...wpPostState(p), slug: m.slug }, wpFileState(ver)).length));
+    if (left.length) {
+      report.leftovers = left.map((p) => ({ id: p.id, slug: p.slug, status: p.status }));
+      const names = left.map((p) => `post ${p.id} "${p.slug}" (${p.status})`).join(", ");
+      const live = left.filter((p) => wpLiveish(p.status));
+      if (!live.length || dry) throw new Refused(`${names} is this file's post from an earlier run, published under a unique slug because another post holds "${m.slug}". Nothing new is created: find the post that holds "${m.slug}" (another user's draft, or a trashed post) and remove it, then remove or rename ${left.length > 1 ? "these" : "this one"} in the WordPress admin${live.length ? ` (${live.map((p) => `post ${p.id} is ${liveAs(p.id, p.slug)}`).join("; ")})` : ""}`, "slug-leftover");
+      for (const p of live) {
+        let status = null;
+        try { const r = await api.updatePost(p.id, { status: "draft" }); written.push({ what: "unpublish", id: p.id, why: "slug-leftover" }); status = r?.status ?? null; } catch { status = null; }
+        if (status !== "draft") report.liveAs = [report.liveAs, liveAs(p.id, p.slug)].filter(Boolean).join("; ");
+      }
+      report.rolledBack = !report.liveAs;
+      throw new WrittenButDifferent(`${names} is this file's post from an earlier run, published under a unique slug because another post holds "${m.slug}". ${report.rolledBack ? "It was put back to draft" : `Putting it back to draft FAILED: ${report.liveAs}`}. Nothing new is created: find the post that holds "${m.slug}" and remove it, then remove or rename the leftover in the WordPress admin before publishing again`, "slug-leftover");
+    }
+  }
+  if (dry) {
+    report.wouldCreate = !target;
+    report.target = target ? { id: target.id, status: target.status } : null;
+    report.media = needsMedia ? { local: [...new Set(mediaRefsOf(parsed.body, o.media.prefix).images)].length + (coverRefOf(parsed, o.media) ? 1 : 0), inLibrary: index ? index.size : 0 } : null;
+    report.calls = api.calls; out(report); return 0;
+  }
+
+  // 2. Media: upload (or find by bytes) and read back every local image; the body gets the media URLs.
+  let sent = parsed;
+  if (o.media) {
+    const r = await prepareMedia({ api: mediaApi, parsed, media: o.media, dry: false });
+    sent = r.parsed;
+    if (r.images.length) report.media = r.images.map(({ url, file: rel, hash, reused, uploaded, mediaId, cmsUrl, verified, cover }) => ({ url, file: rel, hash, reused, uploaded, mediaId: mediaId ?? null, cmsUrl: cmsUrl ?? null, ...(cover ? { cover } : {}), verified: !!verified }));
+  }
+  const cover = sent.cover ? { id: sent.cover.id, alt: String(m.imageAlt ?? "") } : null;
+  if (cover) {
+    const item = await api.mediaItem(cover.id);
+    if ((item.alt_text ?? "") !== cover.alt) {
+      await api.updateMedia(cover.id, { alt_text: cover.alt });
+      written.push({ what: "media-alt", id: cover.id });
+      const back = await api.mediaItem(cover.id);
+      if ((back.alt_text ?? "") !== cover.alt) throw new WrittenButDifferent(`the cover's alt text did not stick (media ${cover.id} has "${String(back.alt_text).slice(0, 80)}")`);
+    }
+    report.cover = { id: cover.id, alt: true };
+  }
+
+  // 3. The post.
+  const head = wpFileState(sent);
+  const meta = {};
+  if (ws.seoMeta?.title && JSON.stringify(m.seoTitle ?? null) !== JSON.stringify(previous ? previous.meta.seoTitle ?? null : null)) meta[ws.seoMeta.title] = m.seoTitle ?? "";
+  if (ws.seoMeta?.description && JSON.stringify(m.seoDescription ?? null) !== JSON.stringify(previous ? previous.meta.seoDescription ?? null : null)) meta[ws.seoMeta.description] = m.seoDescription ?? "";
+  const hasMeta = Object.keys(meta).length > 0;
+  let id = target?.id ?? null;
+  if (!target) {
+    const fields = { status: "draft", slug: m.slug, title: m.title, content: head.html, excerpt: m.excerpt ?? "", ...(cover ? { featured_media: cover.id } : {}), ...terms, ...(hasMeta ? { meta } : {}) };
+    const created = await api.createPost(fields);
+    id = created.id;
+    written.push({ what: "create-draft", id });
+    report.created = id;
+    await wpCheck(api, id, { slug: m.slug, status: "draft", sent: { title: m.title, excerpt: m.excerpt ?? "", html: head.html }, head, image: cover ? cover.id : undefined, ...(hasMeta ? { meta } : {}) }, report, "draft");
+  } else if (target.status !== "publish") {
+    const diff = wpDiff(wpPostState(target), head);
+    if (diff.length || hasMeta || Object.keys(terms).length) {
+      await api.updatePost(id, { title: m.title, content: head.html, excerpt: m.excerpt ?? "", ...(cover ? { featured_media: cover.id } : {}), ...terms, ...(hasMeta ? { meta } : {}) });
+      written.push({ what: "update-draft", id });
+      await wpCheck(api, id, { slug: m.slug, status: target.status, sent: { title: m.title, excerpt: m.excerpt ?? "", html: head.html }, head, image: cover ? cover.id : undefined, ...(hasMeta ? { meta } : {}) }, report, "draft");
+    } else report.draftReason = "the WordPress draft already matches the file";
+  }
+
+  if (mode === "draft") {
+    const p = await api.post(id);
+    report.id = id;
+    report.status = p?.status ?? null;
+    report.previewUrl = p?.link ? `${p.link}${p.link.includes("?") ? "&" : "?"}preview=true` : null;
+    report.previewNeedsLogin = true;
+    report.calls = api.calls; out(report); return 0;
+  }
+
+  // 4. Publish (a draft), or update the live post in place.
+  let sentFields = {};
+  if (!target || target.status !== "publish") {
+    sentFields = { title: m.title, excerpt: m.excerpt ?? "", html: head.html };
+    const same = (await api.postsBySlug(m.slug)).filter((p) => p.id !== id);
+    if (same.length) throw new Refused(`another post (${same.map((p) => `${p.id} ${p.status}`).join(", ")}) has the slug "${m.slug}": WordPress would publish this one as "${m.slug}-2". Nothing was published; the draft ${id} stays`, "slug-collision");
+    // Listed before the request: a lost response may still have published.
+    written.push({ what: "publish", id });
+    let res;
+    try { res = await api.updatePost(id, { status: "publish" }); }
+    catch (e) { await wpAfterPublishError(api, id, m.slug, report, written, e); }
+    report.published = true;
+    // The slug and status come from the publish response itself; a response without them is read back by id.
+    let now = res && typeof res.slug === "string" && typeof res.status === "string" ? { slug: res.slug, status: res.status } : null;
+    if (!now) {
+      try { const p = await api.post(id); now = p ? { slug: p.slug, status: p.status } : null; }
+      catch (e) { await wpAfterPublishError(api, id, m.slug, report, written, e); }
+    }
+    // WordPress made the slug unique at publish: take it down again at once (back to draft, never deleted).
+    if (now && wpLiveish(now.status) && now.slug !== m.slug) await wpRollbackSlug(api, id, m.slug, now.slug, report, written);
+  } else {
+    const diff = wpDiff(wpPostState(target), head);
+    const fields = {};
+    if (diff.includes("title")) fields.title = m.title;
+    if (diff.includes("body")) fields.content = head.html;
+    if (diff.includes("excerpt")) fields.excerpt = m.excerpt ?? "";
+    if (diff.includes("image") && cover) fields.featured_media = cover.id;
+    if (hasMeta) fields.meta = meta;
+    if (diff.includes("slug")) throw new Refused("the slug of a live post never changes here", "other-post");
+    if (!Object.keys(fields).length) { report.published = false; report.reason = "WordPress already matches the file"; }
+    else { await api.updatePost(id, fields); written.push({ what: "update-live", id, fields: Object.keys(fields) }); report.published = true; }
+    sentFields = { ...(fields.title !== undefined ? { title: fields.title } : {}), ...(fields.excerpt !== undefined ? { excerpt: fields.excerpt } : {}), ...(fields.content !== undefined ? { html: fields.content } : {}) };
+  }
+  // Read back: what was sent must be stored as sent (raw), and every part of the file must show (raw or rendered form;
+  // parts of a live post that were not sent keep their old stored form).
+  let final;
+  try { final = await wpCheck(api, id, { slug: m.slug, status: "publish", sent: sentFields, head, image: cover ? cover.id : undefined, ...(hasMeta ? { meta } : {}) }, report, "live"); }
+  catch (e) { if (e instanceof WrittenButDifferent || !(!target || target.status !== "publish")) throw e; await wpAfterPublishError(api, id, m.slug, report, written, e); }
+  report.id = id;
+  report.status = final.status;
+  report.publishedAt = gmtOf(final.date_gmt);
+  report.liveUrl = final.link ?? null;
+  try { const revs = await api.revisions(id); report.revisions = { count: Array.isArray(revs) ? revs.length : null, latest: Array.isArray(revs) && revs[0] ? revs[0].id : null }; }
+  catch (e) { report.revisions = { count: null, error: e.status ? `HTTP ${e.status}` : e.message }; }
+  if (flags["write-back"] && report.verified) {
+    const meta2 = { ...parsed.meta, id: String(final.id), status: final.status, publishedAt: gmtOf(final.date_gmt) };
+    writeFileSync(file, stringifyMirror(meta2, parsed.body));
+    report.wroteBack = ["id", "status", "publishedAt"];
+  }
+  report.calls = api.calls;
+  out(report);
+  return report.verified ? 0 : 2;
+}
+
+/** Read back after a write; a difference is exit 2 (written, but not what was sent). */
+async function wpCheck(api, id, { slug, status, sent = {}, head, image, meta }, report, step) {
+  const rb = await wpReadBack(api, id, { slug, status, title: sent.title, excerpt: sent.excerpt, html: sent.html, image, meta });
+  if (rb.post && head) for (const part of wpDiff(wpPostState(rb.post), { ...head, image: undefined })) if (!rb.problems.includes(part === "body" ? "content" : part) && part !== "slug") rb.problems.push(part === "body" ? "content" : part);
+  report.readBack = { ...(report.readBack || {}), [step]: { ok: rb.problems.length === 0, problems: rb.problems, contentHash: rb.contentHash ?? null, rawExact: rb.rawExact ?? null } };
+  if (step === "live") report.verified = rb.problems.length === 0;
+  if (rb.problems.length) {
+    if (step === "live") report.mismatch = rb.problems;
+    throw new WrittenButDifferent(`after the ${step} write, WordPress post ${id} differs from what was sent (${rb.problems.join(", ")})`, "read-back-mismatch");
+  }
+  return rb.post;
+}
+
+/** cms unpublish (WordPress): a live post back to draft, never deleted. --file <mirror file> or --id <post id>. */
+async function wpUnpublishCmd(flags, deps) {
+  const ws = wpWriteSettings(flags);
+  const dry = !!flags.dry;
+  if (!ws.writesOn && !dry) throw new Refused(WORDPRESS_WRITES_OFF, "wordpress-writes-off");
+  let slug = null, id = flags.id != null ? Number(flags.id) : null, file = null;
+  if (flags.file) {
+    const r = readFile(flags);
+    file = r.file; slug = r.parsed.meta.slug;
+    if (r.parsed.meta.id != null && r.parsed.meta.id !== "") id = Number(r.parsed.meta.id);
+  }
+  if (id == null && !slug) throw new Error("give --file <mirror file> or --id <post id>");
+  const written = [];
+  const report = { cms: "wordpress", action: "unpublish", file, slug, dry, written };
+  const api = wpWriterFor(flags, deps, ws.writesOn && !dry);
+  try {
+    await wpRoleCheck(api, report);
+    let p;
+    if (id != null) p = await api.post(id);
+    else { const hits = (await api.postsBySlug(slug)).filter((x) => x.status === "publish"); if (hits.length > 1) throw new Refused(`${hits.length} published posts have slug "${slug}"`, "slug-taken"); p = hits[0] || null; }
+    if (!p) throw new Refused(`no post ${id ?? slug} in WordPress`, "no-post");
+    if (slug && p.slug !== slug) throw new Refused(`post ${p.id} is "${p.slug}" in WordPress but the file says "${slug}"`, "other-post");
+    report.id = p.id; report.slug = p.slug;
+    if (p.status !== "publish") { report.unpublished = false; report.reason = `the post is already "${p.status}"`; report.calls = api.calls; out(report); return 0; }
+    const before = { slug: p.slug, title: p.title?.raw, html: p.content?.raw };
+    if (dry) { report.wouldUnpublish = true; report.calls = api.calls; out(report); return 0; }
+    await api.updatePost(p.id, { status: "draft" });
+    written.push({ what: "unpublish", id: p.id });
+    const rb = await wpReadBack(api, p.id, { ...before, status: "draft" });
+    report.readBack = { ok: rb.problems.length === 0, problems: rb.problems };
+    report.unpublished = rb.post?.status === "draft";
+    report.verified = rb.problems.length === 0;
+    report.calls = api.calls; out(report);
+    return report.verified ? 0 : 2;
+  } catch (e) { e.wpReport = report; report.calls = api.calls; throw e; }
+}
+
+/** cms revisions --id <post id> (WordPress, credentials, GET only): the post's stored revisions. */
+async function wpRevisionsCmd(flags, deps) {
+  if (flags.id == null) throw new Error("give --id <post id>");
+  const api = wpWriterFor(flags, deps, false);
+  const p = await api.post(flags.id);
+  if (!p) { out({ cms: "wordpress", action: "revisions", id: Number(flags.id), found: false, calls: api.calls }); return 1; }
+  const revs = await api.revisions(p.id);
+  out({ cms: "wordpress", action: "revisions", id: p.id, slug: p.slug, status: p.status, contentHash: wpBodyHash(p.content?.raw), count: revs.length, revisions: revs.map((r) => ({ id: r.id, modifiedAt: gmtOf(r.modified_gmt), author: r.author ?? null })), calls: api.calls });
+  return 0;
+}
+
+async function wordpressCms(sub, flags, deps) {
+  const run = {
+    export: wpExportCmd, inspect: wpInspectCmd, schema: wpInspectCmd, post: wpPostCmd, validate: validateCmd, "media-refs": mediaRefsCmd,
+    draft: (f, d) => wpWriteCmd("draft", f, d), publish: (f, d) => wpWriteCmd("publish", f, d), unpublish: wpUnpublishCmd, revisions: wpRevisionsCmd,
+  }[sub];
+  try {
+    if (sub === "discard" || sub === "preview-check") {
+      if (!wpWriteSettings(flags).writesOn) throw new Refused(WORDPRESS_WRITES_OFF, "wordpress-writes-off");
+      if (sub === "preview-check") throw new Refused("preview-check is for EmDash; on WordPress, drafts are unpublished posts (cms draft) and are never public", "wordpress-not-supported");
+      out({ cms: "wordpress", action: "discard", refusal: "no-draft", discarded: false, reason: "WordPress drafts are never deleted or trashed by the mirror; remove an unwanted draft in the WordPress admin" });
+      return 4;
+    }
+    if (!run) throw new Error("usage (WordPress): cms export|inspect|post|validate|media-refs|draft|publish|unpublish|revisions (see docs/cms-mirror.md)");
     return await run(flags, deps);
   } catch (e) {
-    if (e instanceof Refused) { out({ cms: "wordpress", action: sub, refused: true, refusal: e.refusal, error: e.message }); return 3; }
-    if (e instanceof WordPressError) { out({ cms: "wordpress", action: sub, error: e.message, status: e.status, url: e.url, code: e.code }); return 1; }
+    const r = e.wpReport ? { ...e.wpReport } : {};
+    if (e instanceof Refused) { out({ cms: "wordpress", action: sub, ...r, refused: true, refusal: e.refusal, error: e.message }); return 3; }
+    if (e instanceof WrittenButDifferent) { out({ cms: "wordpress", action: sub, ...r, verified: false, ...(e.refusal ? { refusal: e.refusal } : {}), error: e.message }); return 2; }
+    if (e instanceof MediaError) { out({ cms: "wordpress", action: sub, ...r, refused: e.exit === 3, refusal: e.refusal, error: e.message }); return e.exit || 1; }
+    if (e instanceof WordPressError) { out({ cms: "wordpress", action: sub, ...r, error: e.message, status: e.status, url: e.url, code: e.code, ...(e.uncertain ? { uncertain: true } : {}) }); return e.code === WRITES_OFF_CODE ? 3 : 1; }
+    if (e.report) { out({ cms: "wordpress", action: sub, ...r, error: e.message, ...e.report }); return 1; }
     throw e;
   }
 }

@@ -105,7 +105,7 @@ Set `"coverDir"` (a folder inside the repository, next to `"mediaDir"`, which is
 A local cover needs `imageAlt` (one line, at most 300 characters; `media-cover-alt` otherwise). It goes through the same steps as a body image (path rules, type from the first bytes, size limit, upload or reuse by content hash, read-back) and is then set as the post's featured image: `featured_image` = `{ provider: "local", id, src, alt, width, height, mimeType, filename, meta: { storageKey } }` (width and height are read from the JPEG or PNG header). One cover per post. The file in git keeps its local path. `image` is compared as `{ src, alt }`, so a changed cover or alt text is a change of the post; a change of only the cover is saved as a draft and published like any other change. A file without a local cover never touches the CMS image. `discard` recognises its own preview draft with the cover.
 
 
-## WordPress (read only)
+## WordPress
 
 A site whose settings file has `"type": "wordpress"` (or `--cms wordpress`) is read through the public WordPress REST API (`wp-json`, namespace `wp/v2`) instead of EmDash. Code: `src/cms/wordpress.mjs` (client, post to mirror file), `src/cms/wp-html.mjs` (HTML and Markdown). Decision D78. Without that type, every `cms` command behaves exactly as above.
 
@@ -117,7 +117,8 @@ Connection: the wp-json root from `--url`, the settings file's `"url"` (for exam
 | `cms inspect` (also `schema`) | The API index: site name, namespaces (`wp/v2`, `yoast/v1`), authentication methods, whether posts carry the Yoast head, and the post count. |
 | `cms post --id <n>` or `--slug <slug>` [`--text`] | One post's conversion report (Yoast head, opaque blocks, round trip); `--text` adds the file it would write. |
 | `cms validate`, `cms media-refs` | As for EmDash (offline). |
-| `cms draft`, `publish`, `discard`, `preview-check` | Refused before any request: exit 3, `refusal: wordpress-writes-off`, "WordPress writes are not enabled (needs an Editor user + Application Password, GO item)". |
+| `cms draft`, `publish`, `unpublish`, `discard`, `preview-check` | Unless the settings file has `"writes": true` (the JSON value true; a string or a flag does not count): refused before any request, exit 3, `refusal: wordpress-writes-off`. With `--dry` they read only (GET) and report what they would do. See "WordPress writes" below. |
+| `cms revisions --id <n>` | A post's stored revisions and its body hash (credentials, GET only). |
 
 Settings keys besides `type` and `url`: `delayMs` (default 1000, at least 250 between requests), `timeoutMs` (20000), `maxBytes` (8 MB per response), `perPage` (1-100, default 100), `maxPages` (50; a longer list is reported `truncated` and export exits 1). There are no retries.
 
@@ -128,3 +129,29 @@ Body: the rendered HTML (`content.rendered`) converted to Markdown. Headings (an
 What does not survive Markdown back to HTML: WordPress's default block classes (`wp-block-heading`, `wp-block-paragraph`, `wp-block-list`, `wp-block-quote`, `wp-block-separator`, `wp-block-code`, `wp-block-image`), `b` and `i` (written back as `strong` and `em`), character references (`&#8217;` comes back as the character), and whitespace between and inside blocks. Block-editor comments are not in the rendered HTML at all, so a post saved from Markdown would be a classic (freeform) post in the block editor. These matter only for the write half.
 
 Known limits: tested against WordPress 7.1 with Yoast SEO through recorded public responses (`test/fixtures/wordpress/`) and one live read-only run; other versions and themes are not tested. Drafts, scheduled and private posts need a login and are not listed. The rendered HTML includes what filters and shortcodes produced, not what the editor stored (`content.raw` needs a login).
+
+### WordPress writes
+
+Off by default. On when the settings file has `"writes": true` and the environment holds `WORDPRESS_USER` and `WORDPRESS_APP_PASSWORD` (an Application Password of the user that publishes; HTTP Basic over https; never in a flag, a file or the output). Missing credentials: exit 3, `wordpress-no-credentials`, nothing sent. Decision D79.
+
+| Command | What it does |
+|---|---|
+| `cms draft --file <f> --settings cms.json` | A new file (no `id`) becomes an unpublished WordPress draft: created, or the draft this file made earlier is updated. Reports `previewUrl` (needs a login). A published post has no separate draft in WordPress, so a file with an `id` is refused (`wordpress-live-no-draft`). |
+| `cms publish --file <f> --settings cms.json [--base-ref <ref>] [--write-back]` | A new file: its draft is created or updated and read back, then published and read back again. A file with an `id`: the live post is updated in place, only the parts that changed, and only while it still equals the file's previous version (`--base` or `--base-ref`; otherwise `live-changed`). `--write-back` writes `id`, `status` (`publish`) and `publishedAt` (UTC, `Z`) into the file. |
+| `cms unpublish --file <f>` or `--id <n>` | A live post back to draft, read back (slug and body unchanged). Never deleted, never trashed. |
+| `cms discard` | Exit 4: the mirror never deletes a WordPress draft; remove one in the admin. |
+| `cms preview-check` | Refused (`wordpress-not-supported`): EmDash only. |
+
+Every write is read back at once: slug, status, raw title and excerpt, a hash of the body's normalized blocks (`readBack.*.contentHash`, and `rawExact` when the stored HTML is byte-equal to what was sent), the featured image, and SEO meta when written. A difference is exit 2 (`read-back-mismatch`): written, but not as sent. There is no retry: the first failed request stops the run; the report lists in `written` what already landed, with the HTTP `status` and WordPress `code`, and `uncertain: true` when a write timed out or the connection broke.
+
+Before the first write: the user's capabilities (`publish_posts`, and `upload_files` when the file has local images), the slug (a published post of someone else, two posts, a scheduled or private one: `slug-taken`; an unpublished draft not made from this file: `foreign-draft`), the terms, the SEO keys. Just before publishing, other posts with the slug are checked again (`slug-collision`). WordPress makes a slug unique only at publish and checks it against every post, drafts of other users included, which this user cannot see; when WordPress publishes the post as `<slug>-2` anyway, the post is put back to draft at once and the run exits 2 (`slug-collision`).
+
+Body: the Markdown converted to classic HTML (`markdownToHtml`), without block-editor comments; the block editor shows it as one Classic block. Users without `unfiltered_html` (Author, Editor on multisite) have their HTML filtered by WordPress on save; the read-back catches anything it removed.
+
+Media: the local images (the `mediaDir` and `coverDir` rules above) are uploaded through `POST /wp/v2/media` with the slug `<mediaSlugPrefix>-<sha1 hex of the bytes>` (settings `mediaSlugPrefix`, default `sha1`), so a later run finds the same bytes in the media library and never uploads them twice; every image is fetched back from its URL and must hash to the local file. The cover becomes the featured image and its `imageAlt` the media item's alt text (read back).
+
+Categories and tags (new posts only): slugs of existing terms; a slug the site does not have is refused (`term-missing`), never created. A new post without categories gets the site's default category.
+
+SEO: WordPress core's REST API does not expose Yoast SEO's per-post fields. The settings key `"seoMeta": { "title": "<meta key>", "description": "<meta key>" }` names post meta keys the site registered for REST; without it a file's `seoTitle`, `seoDescription`, `seoImage`, `canonical` and `noIndex` must stay null and false on a new post, or as in the previous version, otherwise the write is refused (`seo-not-writable`) rather than silently dropped.
+
+Settings keys for writes: `writes` (true), `mediaSlugPrefix`, `seoMeta`, and `timeoutMs` (per request).

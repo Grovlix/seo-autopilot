@@ -1390,3 +1390,22 @@ Review R2b (2026-11-26): only the current file goes live; file names and post fi
 **Tradeoffs.** Raw HTML blocks are not editable as Markdown; on posts that are a pasted HTML document the whole body is one such block. The public API returns rendered HTML, not the stored editor content, so a later write from Markdown would turn a block-editor post into a classic post and drop default block classes. Yoast's computed title (with the site name) is stored as `seoTitle`; writing it back as the per-post Yoast title would double the suffix. Both are for the write half to settle.
 
 **Not decided here (write half).** Auth (Editor user + Application Password over HTTP Basic, env vars only), Yoast meta writes over REST, cache purge after publish, a revisions round trip on a draft before any publish, and whether to send `content.raw` (needs `context=edit`) for posts written in the block editor.
+
+## D79 (2026-12-10): WordPress writes behind a settings switch, an Application Password, and a read-back after every write
+
+**Context.** D78 left the write half open: auth, Yoast fields, cache purge, revisions, and whether to send block markup. A site in the multi-blog plan needs `draft`, `publish` and `unpublish` with the same guarantees as EmDash: nothing written by default, refuse rather than guess, and every write proven by reading it back.
+
+**Decision.**
+- `createWordPressWriter` (in `src/cms/wordpress.mjs`) authenticates with an Application Password (HTTP Basic, env `WORDPRESS_USER` and `WORDPRESS_APP_PASSWORD`, https only, no credentials in the URL, a timeout per request) and refuses every non-GET unless it was built with `writes === true`. The `cms` commands build it with writes on only when the settings file holds `"writes": true` (the JSON value; a flag cannot turn writes on). No retry on any request.
+- Posts: `draft` creates or updates an unpublished draft of a new file; `publish` goes through that draft (create, read back, publish, read back) or updates a live post in place with only the changed fields, guarded by the previous version as for EmDash; `unpublish` sets status draft. Nothing is ever deleted or trashed (`discard` exits 4).
+- Read-back after every write: slug, status, raw title and excerpt, the normalized-block hash of the body, featured image, SEO meta. A difference is exit 2.
+- Slugs: WordPress makes a slug unique only at publish (drafts keep theirs) and against posts the user may not see. The mirror checks before publishing and, if WordPress still publishes under `-2`, puts the post back to draft at once.
+- Media: uploaded with the slug `<prefix>-<sha1 of the bytes>` so the media library is searchable by content hash without a plugin; each image is fetched back and hashed.
+- Terms: existing ids only; a missing slug refuses.
+- Body: classic HTML from the Markdown (no block comments).
+- Yoast: not writable through core REST (no `_yoast_wpseo_*` meta is registered). A file may not change SEO keys unless `seoMeta` names registered meta keys; refusing beats dropping the change.
+
+**Tradeoffs.** Classic HTML means a post opens as one Classic block in the block editor; block markup would need a Markdown-to-blocks serializer that WordPress's own parser agrees with, which no test here can prove. The slug-hash media key depends on WordPress keeping the requested slug (checked on every upload; a site that rewrites attachment slugs makes the upload fail with `media-slug-not-kept`). Without the SEO meta, the head of a new post is what the SEO plugin computes from the title and excerpt.
+
+**Not decided here.** Cache purge (a site concern: what caches the HTML, and whether a publish clears it), and the user role (the site owner's call; the lowest role with `publish_posts` and `upload_files` is enough for new posts).
+
