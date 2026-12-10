@@ -1030,8 +1030,14 @@ async function wpRoleCheck(api, report) {
   const caps = me?.capabilities && typeof me.capabilities === "object" && !Array.isArray(me.capabilities) ? me.capabilities : null;
   if (!caps) throw new Refused("users/me returned no capabilities for the user of the Application Password, so its role cannot be checked; the mirror writes only as an Author (publish_posts, upload_files, and never edit_others_posts)", "wordpress-no-capability");
   if (caps.edit_others_posts) throw new Refused(`the user of the Application Password can edit other users' posts (edit_others_posts${report.user.roles ? `, roles ${report.user.roles.join(", ")}` : ""}); the mirror writes only as an Author: give it a user with the Author role`, "wordpress-role-too-high");
+  // Review of #22 (C1): the capabilities alone can be shaped by a user_has_cap filter, and a multisite super admin may hold no site
+  // role at all. The user GO step (a) makes has exactly the role "author"; anything else (missing roles included) is refused.
+  if (!(report.user.roles && report.user.roles.length === 1 && report.user.roles[0] === "author")) throw new Refused(`the user of the Application Password has the roles ${report.user.roles ? JSON.stringify(report.user.roles) : "(none returned by users/me)"}, not exactly ["author"]; the mirror writes only as an Author: give it a user with the Author role and no other`, "wordpress-role-not-author");
   return { me, caps };
 }
+
+/** A post WordPress shows, or will show at its date: "future" is a publish that WordPress scheduled (a post date ahead of now). */
+const wpLiveish = (status) => status === "publish" || status === "future";
 
 /** "LIVE as <slug>" for the report when a post may be live under a slug it must not have. */
 const liveAs = (id, slug) => (slug ? `LIVE as "${slug}" (post ${id}): put it back to draft in the WordPress admin now` : `MAYBE LIVE (post ${id}; its slug and status could not be read): check it in the WordPress admin now`);
@@ -1047,7 +1053,7 @@ async function wpAfterPublishError(api, id, slug, report, written, err) {
   for (let i = 0; i < 2 && !p; i++) { try { p = await api.post(id); } catch { /* read again once */ } }
   if (!p) { report.liveAs = liveAs(id, null); throw err; }
   report.afterError = { id, status: p.status, slug: p.slug };
-  if (p.status === "publish" && p.slug !== slug) await wpRollbackSlug(api, id, slug, p.slug, report, written);
+  if (wpLiveish(p.status) && p.slug !== slug) await wpRollbackSlug(api, id, slug, p.slug, report, written);
   throw err;
 }
 
@@ -1160,7 +1166,7 @@ async function wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, repo
     if (left.length) {
       report.leftovers = left.map((p) => ({ id: p.id, slug: p.slug, status: p.status }));
       const names = left.map((p) => `post ${p.id} "${p.slug}" (${p.status})`).join(", ");
-      const live = left.filter((p) => p.status === "publish");
+      const live = left.filter((p) => wpLiveish(p.status));
       if (!live.length || dry) throw new Refused(`${names} is this file's post from an earlier run, published under a unique slug because another post holds "${m.slug}". Nothing new is created: find the post that holds "${m.slug}" (another user's draft, or a trashed post) and remove it, then remove or rename ${left.length > 1 ? "these" : "this one"} in the WordPress admin${live.length ? ` (${live.map((p) => `post ${p.id} is ${liveAs(p.id, p.slug)}`).join("; ")})` : ""}`, "slug-leftover");
       for (const p of live) {
         let status = null;
@@ -1248,7 +1254,7 @@ async function wpWrite(mode, { flags, ws, o, file, dir, parsed, base, v, m, repo
       catch (e) { await wpAfterPublishError(api, id, m.slug, report, written, e); }
     }
     // WordPress made the slug unique at publish: take it down again at once (back to draft, never deleted).
-    if (now && now.status === "publish" && now.slug !== m.slug) await wpRollbackSlug(api, id, m.slug, now.slug, report, written);
+    if (now && wpLiveish(now.status) && now.slug !== m.slug) await wpRollbackSlug(api, id, m.slug, now.slug, report, written);
   } else {
     const diff = wpDiff(wpPostState(target), head);
     const fields = {};

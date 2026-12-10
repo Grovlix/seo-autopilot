@@ -387,7 +387,7 @@ test("SEO fields: refused when the REST API cannot write them (no seoMeta), writ
 });
 
 test("a user without publish_posts: refused before any write", async (t) => {
-  const wp = await startFakeWordPress({ roles: ["contributor"], capabilities: { edit_posts: true, publish_posts: false, upload_files: false } }); t.after(wp.close);
+  const wp = await startFakeWordPress({ roles: ["author"], capabilities: { edit_posts: true, publish_posts: false, upload_files: false } }); t.after(wp.close); // an Author whose publish_posts a filter removed (a Contributor is refused by role, C1)
   const s = site(wp);
   const { code, report } = await cmd(wp, "publish", s);
   assert.equal(code, 3);
@@ -539,4 +539,79 @@ test("role ceiling: no capabilities from users/me, or edit_others_posts (Editor,
     assert.equal(u.report.refusal, refusal, "unpublish");
     assert.deepEqual(wp.writes(), []);
   }
+});
+
+// ------------------------------------------------------------------------------------------------ review of #22, round 2 (C1, C2)
+
+test("C1: roles must be exactly [\"author\"]: a filter-shaped admin, a super admin with no site role, missing roles or author plus another role are refused before any write", async (t) => {
+  const caps = { publish_posts: true, upload_files: true, edit_posts: true }; // what an Author has: the capabilities alone pass
+  for (const roles of [["administrator"], [], null, ["author", "editor"], ["Author"], ["contributor"]]) { // null: users/me returned no roles
+    const wp = await startFakeWordPress({ roles, capabilities: caps }); t.after(wp.close);
+    wp.addPost({ id: 200, slug: "mine", status: "publish", author: wp.state.userId, title: "Mine" });
+    const s = site(wp);
+    for (const sub of ["draft", "publish"]) {
+      const r = await cmd(wp, sub, s);
+      assert.equal(r.code, 3, `${JSON.stringify(roles)} ${sub}: ${r.text}`);
+      assert.equal(r.report.refusal, "wordpress-role-not-author", `${JSON.stringify(roles)} ${sub}`);
+    }
+    const u = await run(["unpublish", "--id", "200", "--settings", s.st], DEPS, creds(wp));
+    assert.equal(u.code, 3, u.text);
+    assert.equal(u.report.refusal, "wordpress-role-not-author", `${JSON.stringify(roles)} unpublish`);
+    assert.deepEqual(wp.writes(), [], JSON.stringify(roles));
+  }
+  // exactly ["author"] goes on (the default fake user)
+  const wp = await startFakeWordPress(); t.after(wp.close);
+  const r = await cmd(wp, "publish", site(wp));
+  assert.equal(r.code, 0, r.text);
+});
+
+test("C2: WordPress schedules the publish (status future) under -2: put back to draft, exit 2, named; a re-run adds no post", async (t) => {
+  const wp = await startFakeWordPress({ publishAs: "future" }); t.after(wp.close);
+  wp.addPost({ slug: SLUG, status: "draft", author: 1, title: "Someone else's draft" }); // hidden from this user
+  const s = site(wp);
+  const r1 = await cmd(wp, "publish", s);
+  assert.equal(r1.code, 2, r1.text);
+  assert.equal(r1.report.refusal, "slug-collision");
+  assert.equal(r1.report.rolledBack, true);
+  assert.match(r1.report.error, new RegExp(`as "${SLUG}-2"`));
+  const mine = postsOf(wp).filter((p) => p.author === wp.state.userId);
+  assert.deepEqual(mine.map((p) => [p.slug, p.status]), [[`${SLUG}-2`, "draft"]]);
+  const r2 = await cmd(wp, "publish", s);
+  assert.equal(r2.code, 3, r2.text);
+  assert.equal(r2.report.refusal, "slug-leftover");
+  assert.equal(postsOf(wp).length, 2, "no post added");
+  noDelete(wp);
+});
+
+test("C2: the publish response is lost and the read finds it scheduled (future) under -2: back to draft through the recovery, exit 2", async (t) => {
+  const wp = await startFakeWordPress({ publishAs: "future" }); t.after(wp.close);
+  wp.addPost({ slug: SLUG, status: "draft", author: 1, title: "Someone else's draft" });
+  const s = site(wp);
+  const r = await run(["publish", "--file", s.file, "--settings", s.st], { ...DEPS, fetch: faultyFetch("lost") }, creds(wp));
+  assert.equal(r.code, 2, r.text);
+  assert.equal(r.report.refusal, "slug-collision");
+  assert.equal(r.report.rolledBack, true);
+  assert.equal(r.report.afterError?.status, "future");
+  assert.equal(r.report.liveAs, undefined);
+  assert.deepEqual(postsOf(wp).filter((p) => p.author === wp.state.userId).map((p) => p.status), ["draft"]);
+  noDelete(wp);
+});
+
+test("C2: the rollback of a scheduled -2 post fails: the report says LIVE as with the id, exit non-zero", async (t) => {
+  const wp = await startFakeWordPress({ publishAs: "future" }); t.after(wp.close);
+  wp.addPost({ slug: SLUG, status: "draft", author: 1, title: "Someone else's draft" });
+  const s = site(wp);
+  // every write after the publish fails: the put-back-to-draft cannot land
+  let published = false;
+  const fetch = async (url, init = {}) => {
+    const body = String(init.body || "");
+    if (published && init.method === "POST" && /\/wp\/v2\/posts\/\d+$/.test(new URL(String(url)).pathname)) return new Response(JSON.stringify({ code: "cf_503" }), { status: 503, headers: { "content-type": "application/json" } });
+    const res = await globalThis.fetch(url, init);
+    if (init.method === "POST" && body.includes('"status":"publish"')) published = true;
+    return res;
+  };
+  const r = await run(["publish", "--file", s.file, "--settings", s.st], { ...DEPS, fetch }, creds(wp));
+  assert.notEqual(r.code, 0, r.text);
+  assert.equal(r.report.rolledBack, false);
+  assert.match(r.report.liveAs, new RegExp(`^LIVE as "${SLUG}-2" \\(post \\d+\\)`));
 });

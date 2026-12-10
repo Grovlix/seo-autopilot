@@ -20,7 +20,7 @@ import { createHash } from "node:crypto";
 const json = (res, status, body, headers = {}) => { res.writeHead(status, { "content-type": "application/json; charset=UTF-8", ...headers }); res.end(JSON.stringify(body)); };
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-export async function startFakeWordPress({ user = "mirror-bot", password = "abcd efgh ijkl mnop qrst uvwx", userId = 7, roles = ["author"], capabilities = { publish_posts: true, upload_files: true, edit_posts: true }, kses = null, render = (html) => html } = {}) {
+export async function startFakeWordPress({ user = "mirror-bot", password = "abcd efgh ijkl mnop qrst uvwx", userId = 7, roles = ["author"], capabilities = { publish_posts: true, upload_files: true, edit_posts: true }, kses = null, render = (html) => html, publishAs = "publish" } = {}) {
   const state = { posts: new Map(), media: new Map(), files: new Map(), revisions: new Map(), terms: { categories: [{ id: 1, slug: "uncategorized" }, { id: 4, slug: "guides" }], tags: [{ id: 9, slug: "salla" }] }, nextId: 200, log: [], faults: [], kses, render, userId };
   const goodAuth = `Basic ${Buffer.from(`${user}:${password.replace(/\s+/g, "")}`).toString("base64")}`;
   let origin = "";
@@ -43,7 +43,7 @@ export async function startFakeWordPress({ user = "mirror-bot", password = "abcd
   };
   const save = (p) => {
     p.modified_gmt = now();
-    if (p.status === "publish") {
+    if (p.status === "publish" || p.status === "future") { // wp_unique_post_slug skips drafts and pending posts only
       p.slug = uniqueSlug(p.slug, p.id, [...state.posts.values()]);
       if (!p.date_gmt) p.date_gmt = now();
     }
@@ -53,6 +53,7 @@ export async function startFakeWordPress({ user = "mirror-bot", password = "abcd
   };
   const apply = (p, b) => {
     for (const k of ["title", "excerpt", "slug", "status", "featured_media"]) if (b[k] !== undefined) p[k] = b[k];
+    if (b.status === "publish") p.status = publishAs; // publishAs "future": WordPress schedules a publish whose post date is ahead
     if (b.content !== undefined) p.content = state.kses ? state.kses(String(b.content)) : String(b.content);
     for (const k of ["categories", "tags"]) if (b[k] !== undefined) {
       if (!Array.isArray(b[k]) || b[k].some((id) => !state.terms[k].some((t) => t.id === id))) return `rest_invalid_param ${k}`;
