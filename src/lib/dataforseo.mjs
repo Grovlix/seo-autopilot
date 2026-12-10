@@ -27,11 +27,29 @@ const BASE = "https://api.dataforseo.com/v3/";
 // (https://docs.dataforseo.com/v3/appendix/user_data/). One read per minute per ledger stays well under that, and another program
 // spending from the same account is seen within a minute.
 const BALANCE_TTL_MS = 60 * 1000;
+// A paid request (and the free balance read) is aborted after TIMEOUT_MS. A caller may give one paid call a longer limit,
+// `post(path, tasks, { timeoutMs })`, between TIMEOUT_MS and MAX_TIMEOUT_MS (some live SERP endpoints take over 30 s); anything
+// else is refused before any request.
 const TIMEOUT_MS = 30 * 1000;
-// A reservation older than this belongs to a run that died mid-call (every call ends within TIMEOUT_MS). It may have been charged,
-// so it is counted as spent at its estimate.
-const STALE_RESERVATION_MS = 10 * 60 * 1000;
+const MAX_TIMEOUT_MS = 180 * 1000;
 const LOCK_STALE_MS = 10 * 1000, LOCK_WAIT_MS = 15 * 1000;
+// The longest a live call can hold its reservation: the balance read (TIMEOUT_MS), the request itself (at most MAX_TIMEOUT_MS; the
+// abort signal also ends a slow body), and the locked write that records its cost (LOCK_WAIT_MS).
+const MAX_RESERVATION_LIFE_MS = TIMEOUT_MS + MAX_TIMEOUT_MS + LOCK_WAIT_MS;
+// A reservation older than this belongs to a run that died mid-call: every live call ends within MAX_RESERVATION_LIFE_MS, so a long
+// call's reservation never expires early. It may have been charged, so it is counted as spent at its estimate.
+const STALE_RESERVATION_MS = Math.max(10 * 60 * 1000, 2 * MAX_RESERVATION_LIFE_MS);
+if (STALE_RESERVATION_MS <= MAX_RESERVATION_LIFE_MS) throw new Error("dataforseo: STALE_RESERVATION_MS must outlast the longest call");
+/** The time limits, read-only (for tests and callers that pick a per-call timeoutMs). */
+export const DFS_TIMEOUTS = Object.freeze({ defaultMs: TIMEOUT_MS, maxMs: MAX_TIMEOUT_MS, maxReservationLifeMs: MAX_RESERVATION_LIFE_MS, staleReservationMs: STALE_RESERVATION_MS });
+
+/** The abort limit for one paid call: TIMEOUT_MS when not given, else a whole number of ms from TIMEOUT_MS to MAX_TIMEOUT_MS. */
+function timeoutOf(opts) {
+  const v = opts?.timeoutMs;
+  if (v === undefined) return { ms: TIMEOUT_MS };
+  if (!Number.isInteger(v) || v < TIMEOUT_MS || v > MAX_TIMEOUT_MS) return { error: `timeoutMs must be a whole number of milliseconds from ${TIMEOUT_MS} to ${MAX_TIMEOUT_MS} (got ${typeof v === "string" ? JSON.stringify(v) : String(v)}).` };
+  return { ms: v };
+}
 const UNWRITABLE = new Set(["EACCES", "EPERM", "EROFS"]);
 // Errors that never reached a billable task: the key was refused, or the request was rate limited. Any other error with no readable
 // cost (a 5xx, a gateway page) may have been billed, so its estimate is recorded.
@@ -369,6 +387,8 @@ export function createCostGuard({ cfg = {}, job = "unknown", env = process.env, 
      * opts.estimateUsd: the caller's own generous estimate for the whole call, in USD. Required for an endpoint this module has no
      * price for (for example "serp/google/ai_mode/live/advanced" is priced as SERP, but "ai_optimization/..." is not); for a
      * known endpoint the higher of the two is used.
+     * opts.timeoutMs: abort this request after that many ms instead of the default 30000 (whole number, 30000 to 180000; anything
+     * else is refused with no request sent). A call that times out is recorded at its estimate, as before.
      */
     async post(rawPath, tasks, opts = {}) {
       if (!dataforseoEnabled(env)) throw new Error("dataforseo: DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD are not set");
@@ -377,6 +397,8 @@ export function createCostGuard({ cfg = {}, job = "unknown", env = process.env, 
       const list = Array.isArray(tasks) ? tasks : [tasks];
       const e = estimateCall(path, list, opts);
       if (e.error) throw new BudgetError(`dataforseo: ${path}: ${e.error} No request was sent.`, "no-estimate", { path });
+      const lim = timeoutOf(opts);
+      if (lim.error) throw new BudgetError(`dataforseo: ${path}: ${lim.error} No request was sent.`, "invalid-config", { path });
       const est = e.usd, id = `${process.pid}-${randomUUID()}`;
       let verdict;
       try {
@@ -420,7 +442,7 @@ export function createCostGuard({ cfg = {}, job = "unknown", env = process.env, 
         }
         let r;
         sent = true;
-        try { r = await f(`${BASE}${path}`, { method: "POST", headers: { Authorization: authHeader(env), "Content-Type": "application/json" }, body: JSON.stringify(list), signal: AbortSignal.timeout(TIMEOUT_MS) }); }
+        try { r = await f(`${BASE}${path}`, { method: "POST", headers: { Authorization: authHeader(env), "Content-Type": "application/json" }, body: JSON.stringify(list), signal: AbortSignal.timeout(lim.ms) }); }
         catch (err) {
           // DataForSEO may have received (and billed) the request before it timed out or the connection dropped: count the estimate.
           finish(est, true);

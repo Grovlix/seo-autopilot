@@ -1409,3 +1409,14 @@ Review R2b (2026-11-26): only the current file goes live; file names and post fi
 
 **Not decided here.** Cache purge (a site concern: what caches the HTML, and whether a publish clears it), and the user role (the site owner's call; the lowest role with `publish_posts` and `upload_files` is enough for new posts).
 
+
+## D80 (2026-12-10): a per-call timeout for slow DataForSEO endpoints; the stale-reservation window follows the longest one
+
+**Context.** Every paid DataForSEO request was aborted after a fixed 30 s. In one live run, 33 of 113 requests to `serp/google/organic/live/advanced` (AI Overviews) and `serp/google/ai_mode/live/advanced` hit that limit. Each was recorded at its estimate (it may have been billed) and returned nothing.
+
+**Decision.**
+- `post(path, tasks, { timeoutMs })` (and `task`) takes a per-call abort limit: a whole number of milliseconds from 30000 to 180000. Without it the limit stays 30 s. Any other value is refused (`BudgetError`, reason `invalid-config`) before a reservation, a balance read or a request. The free balance read keeps 30 s.
+- A timed-out call is still recorded at its estimate, flagged.
+- The stale-reservation window (after which a reservation left by a dead process counts as spent at its estimate) is derived from the longest call: `max(10 minutes, 2 x (balance read 30 s + longest request 180 s + lock wait 15 s))`, so today it stays 10 minutes. A module-load check refuses a window that does not outlast the longest call. `DFS_TIMEOUTS` exports the numbers.
+
+**Tradeoffs.** A longer limit holds the reservation, and the job, longer. A caller that needs more than 180 s for one request is refused rather than allowed to outlive its reservation.
